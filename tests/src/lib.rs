@@ -2,7 +2,12 @@
 //! Host + optional RISC-V guest tests for the Spore 盲盒 Process.
 //!
 //! Default `cargo test` covers policy and filter request framing without an ELF.
-//! Ignored tests need `make build` (or `CID_SPORE_BLINDBOX_PATH`).
+//! Ignored guest tests need `make build`. `make test` also enables the `vm`
+//! feature, which runs the process lock against the checked-in testnet Spore
+//! binary inside cinnabar's FakeRpc.
+
+#[cfg(feature = "vm")]
+mod vm;
 
 use cid_intention_filter::{
     decode_filter_request, encode_filter_request, encode_filter_response, FilterCell,
@@ -11,7 +16,7 @@ use cid_intention_filter::{
 };
 use cid_protocol::{CidArgs, Payload, Script, SCRIPT_HASH_TYPE_TYPE, XUDT_CODE_HASH};
 use cid_spore_blindbox_policy::{
-    classify_intention, BlindboxPayload, BoxOutPoint, MIN_DEPOSIT_CAPACITY,
+    classify_intention, occupied_shannons, BlindboxPayload, BoxOutPoint, MIN_DEPOSIT_CAPACITY,
 };
 
 fn payload() -> BlindboxPayload {
@@ -89,6 +94,47 @@ fn low_deposit_is_reason_five() {
 }
 
 #[test]
+fn occupied_formula_matches_ckb_types() {
+    use ckb_types::packed::{CellOutput, Script};
+    use ckb_types::prelude::*;
+
+    let lock = Script::new_builder()
+        .code_hash([0x11u8; 32].pack())
+        .hash_type(1u8.into())
+        .args([1u8, 2, 3].pack())
+        .build();
+    let typ = Script::new_builder()
+        .code_hash([0x22u8; 32].pack())
+        .hash_type(2u8.into())
+        .args([0u8; 32].as_slice().pack())
+        .build();
+    let with_type = CellOutput::new_builder()
+        .capacity(100u64.pack())
+        .lock(lock)
+        .type_(Some(typ).pack())
+        .build();
+    let data_len = 10usize;
+    let consensus = with_type
+        .occupied_capacity(ckb_types::core::Capacity::bytes(data_len).unwrap())
+        .unwrap();
+    assert_eq!(consensus.as_u64(), occupied_shannons(3, Some(32), data_len));
+
+    let bare_lock = Script::new_builder()
+        .code_hash([0x11u8; 32].pack())
+        .hash_type(1u8.into())
+        .args(Vec::<u8>::new().pack())
+        .build();
+    let bare = CellOutput::new_builder()
+        .capacity(100u64.pack())
+        .lock(bare_lock)
+        .build();
+    let bare_consensus = bare
+        .occupied_capacity(ckb_types::core::Capacity::bytes(0).unwrap())
+        .unwrap();
+    assert_eq!(bare_consensus.as_u64(), occupied_shannons(0, None, 0));
+}
+
+#[test]
 fn garbage_payload_is_reason_six() {
     let args = CidArgs::new(
         [0xA1; 32],
@@ -140,10 +186,10 @@ mod guest {
     use cid_protocol::{CidArgs, Payload, Script as CidScript, TYPE_ID_CODE_HASH};
     use cid_spore_blindbox_policy::{
         treasury_lock, BlindboxPayload, BoxOutPoint, ProcessLockArgs, MIN_DEPOSIT_CAPACITY,
-        SPORE_TYPE_CODE_HASH_TESTNET,
+        SPORE_TESTNET_DEP_TX_HASH, SPORE_TYPE_CODE_HASH_TESTNET,
     };
     use ckb_types::packed::{
-        Byte32, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
+        Byte32, CellDep, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
     };
     use ckb_types::prelude::*;
 
@@ -271,6 +317,22 @@ mod guest {
     }
 
     fn seed_success_host() -> (MockHost, Vec<u8>, [u8; 32]) {
+        seed_success(false)
+    }
+
+    fn spore_code_dep() -> CellDep {
+        CellDep::new_builder()
+            .out_point(
+                OutPoint::new_builder()
+                    .tx_hash(Byte32::from_slice(&SPORE_TESTNET_DEP_TX_HASH).unwrap())
+                    .index(0u32.pack())
+                    .build(),
+            )
+            .dep_type(0u8.into())
+            .build()
+    }
+
+    fn seed_success(include_spore_dep: bool) -> (MockHost, Vec<u8>, [u8; 32]) {
         let type_id = type_id_script(b"blindbox-state");
         let pth: [u8; 32] = type_id.calc_script_hash().unpack();
         let box_hash = [0x44u8; 32];
@@ -333,8 +395,12 @@ mod guest {
                     .build()
             })
             .collect();
+        let mut raw = RawTransaction::new_builder().inputs(inputs.pack());
+        if include_spore_dep {
+            raw = raw.cell_deps(vec![spore_code_dep()].pack());
+        }
         let draft = Transaction::new_builder()
-            .raw(RawTransaction::new_builder().inputs(inputs.pack()).build())
+            .raw(raw.build())
             .build()
             .as_slice()
             .to_vec();
@@ -374,9 +440,31 @@ mod guest {
         let typ_code: [u8; 32] = typ.code_hash().unpack();
         assert_eq!(typ_code, SPORE_TYPE_CODE_HASH_TESTNET);
         assert_eq!(assembled.outputs_data[2], b"spore-demo");
+        let spore_cap: u64 = spore.capacity().unpack();
+        assert_eq!(spore_cap, 200_0000_0000, "spore capacity is not spent");
+        assert!(
+            assembled.outputs_data[0].is_empty(),
+            "state data is unchanged"
+        );
 
         let state_out: u64 = assembled.outputs[0].capacity().unpack();
         assert!(state_out < 300_0000_0000, "fee deducted from state only");
+        assert_eq!(assembled.cell_deps.len(), 1, "spore code dep inserted");
+        let dep_hash: [u8; 32] = assembled.cell_deps[0].out_point().tx_hash().unpack();
+        let dep_index: u32 = assembled.cell_deps[0].out_point().index().unpack();
+        assert_eq!(dep_hash, SPORE_TESTNET_DEP_TX_HASH);
+        assert_eq!(dep_index, 0);
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_assemble_does_not_duplicate_an_existing_spore_dep() {
+        let exec = ProcessExecutor::new(require_bin());
+        let (host, draft, _) = seed_success(true);
+        let assembled = exec.assemble(&draft, host).expect("assemble");
+        assert_eq!(assembled.cell_deps.len(), 1);
+        let dep_hash: [u8; 32] = assembled.cell_deps[0].out_point().tx_hash().unpack();
+        assert_eq!(dep_hash, SPORE_TESTNET_DEP_TX_HASH);
     }
 
     fn host_without_box() -> (MockHost, Vec<u8>, [u8; 32]) {
@@ -508,7 +596,8 @@ mod guest {
             None,
             vec![],
         );
-        // Inventory occupied is ~152 CKB for this lock/type/data; keep capacity tight.
+        // Beneficiary args are 80 bytes. Consensus occupied of that output is
+        // 196 CKB, above this 160 CKB box, so assemble must refuse.
         let box_output = CellOutput::new_builder()
             .capacity(160_0000_0000u64.pack())
             .lock(inventory_lock())

@@ -27,9 +27,10 @@ build:
 test-host:
 	cargo test --locked --workspace --exclude cid_spore_blindbox_process
 
-# Builds the RISC-V guest then runs ignored ELF tests.
+# Builds the RISC-V guest, then runs ignored ELF tests and the FakeRpc VM tests.
 test: build
-	cargo test --locked --workspace --exclude cid_spore_blindbox_process -- --include-ignored
+	cargo test --locked --workspace --exclude cid_spore_blindbox_process --exclude cid-spore-blindbox-tests
+	cargo test --locked -p cid-spore-blindbox-tests --features vm -- --include-ignored
 
 fmt:
 	cargo fmt --all -- --check

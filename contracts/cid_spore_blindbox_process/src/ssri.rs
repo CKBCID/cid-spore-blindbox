@@ -14,18 +14,17 @@ use cid_intention_filter::{
 };
 use cid_protocol::{is_type_id_script, CidArgs};
 use cid_spore_blindbox_policy::{
-    classify_box_cell, fee_from_tx_molecule_len, pack_transfer_spore_witness, treasury_lock,
-    BlindboxPayload, ProcessLockArgs, MAX_SPORE_DATA_LEN,
+    classify_box_cell, fee_from_tx_molecule_len, occupied_shannons, pack_transfer_spore_witness,
+    spore_code_dep, treasury_lock, BlindboxPayload, ProcessLockArgs, MAX_SPORE_DATA_LEN,
 };
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
 use ckb_std::ckb_types::packed::{
-    Byte32, Bytes, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
+    Byte32, Bytes, CellDep, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
 };
 use ckb_std::ckb_types::prelude::*;
 
 const BATCH_MIN: u32 = 1;
 const BATCH_MAX: u32 = 1;
-const SHANNONS_PER_BYTE: u64 = 100_000_000;
 
 pub fn batch_handler(
     _src: &SsriSource,
@@ -142,12 +141,13 @@ pub fn assemble_handler(
     let inventory =
         ProcessLockArgs::inventory(expected_cid.cid_code_hash, expected_cid.cid_hash_type);
     let box_type = box_cell.output.type_().to_opt();
-    let typ_ref = box_type.as_ref().map(|t| {
-        let h: [u8; 32] = t.code_hash().unpack();
-        let ht: u8 = t.hash_type().into();
-        (h, ht)
-    });
-    let typ_ref = typ_ref.as_ref().map(|(h, ht)| (h, *ht));
+    let type_code: Option<[u8; 32]> = box_type.as_ref().map(|t| t.code_hash().unpack());
+    let type_ht: Option<u8> = box_type.as_ref().map(|t| t.hash_type().into());
+    let type_args = box_type.as_ref().map(|t| t.args().raw_data().to_vec());
+    let typ_ref = match (type_code.as_ref(), type_ht, type_args.as_deref()) {
+        (Some(code), Some(ht), Some(args)) => Some((code, ht, args)),
+        _ => None,
+    };
     classify_box_cell(
         &packed_to_script(&box_lock),
         typ_ref,
@@ -167,6 +167,13 @@ pub fn assemble_handler(
     let treasury = packed_script(&treasury_lock())?;
 
     let mut inputs: Vec<CellInput> = raw.inputs().into_iter().collect();
+    // draft 里如果已经花了同一个 OutPoint，再追加一次会变成共识非法的重复输入。
+    if inputs
+        .iter()
+        .any(|input| input.previous_output().as_slice() == box_op.as_slice())
+    {
+        return Err(ProcessError::SporeTransferInvalid);
+    }
     inputs.push(CellInput::new_builder().previous_output(box_op).build());
     let typ = box_cell
         .output
@@ -180,6 +187,7 @@ pub fn assemble_handler(
     let mut spore_id = [0u8; 32];
     spore_id.copy_from_slice(&typ_args);
     let script_hash: [u8; 32] = typ.calc_script_hash().unpack();
+    let cell_deps = ensure_spore_code_dep(raw.cell_deps(), typ.code_hash().as_slice())?;
     let cobuild = pack_transfer_spore_witness(
         &[0u8; 32],
         &script_hash,
@@ -216,7 +224,7 @@ pub fn assemble_handler(
         .raw(
             RawTransaction::new_builder()
                 .version(raw.version())
-                .cell_deps(raw.cell_deps())
+                .cell_deps(cell_deps.clone())
                 .header_deps(raw.header_deps())
                 .inputs(inputs.clone().pack())
                 .outputs(
@@ -263,7 +271,7 @@ pub fn assemble_handler(
         .raw(
             RawTransaction::new_builder()
                 .version(raw.version())
-                .cell_deps(raw.cell_deps())
+                .cell_deps(cell_deps)
                 .header_deps(raw.header_deps())
                 .inputs(inputs.pack())
                 .outputs(vec![recreate, payment_out, spore_out].pack())
@@ -318,13 +326,40 @@ fn packed_script(script: &cid_protocol::Script) -> Result<Script, ProcessError> 
         .build())
 }
 
+/// 与 `CellOutput::occupied_capacity` 相同。分子表头不计入 occupied。
 fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> u64 {
     let lock = output.lock();
-    let mut bytes = 8 + 32 + 1 + lock.args().raw_data().len() + data_len;
-    if let Some(type_script) = output.type_().to_opt() {
-        bytes += 32 + 1 + type_script.args().raw_data().len();
+    let type_args_len = output
+        .type_()
+        .to_opt()
+        .map(|type_script| type_script.args().raw_data().len());
+    occupied_shannons(lock.args().raw_data().len(), type_args_len, data_len)
+}
+
+/// draft 没带 Spore 代码 cell 时补上；已经有同一个 outpoint 则不重复插入。
+fn ensure_spore_code_dep(
+    deps: ckb_std::ckb_types::packed::CellDepVec,
+    type_code_hash: &[u8],
+) -> Result<ckb_std::ckb_types::packed::CellDepVec, ProcessError> {
+    let wanted = spore_code_dep(type_code_hash).ok_or(ProcessError::SporeTransferInvalid)?;
+    let mut all: Vec<CellDep> = deps.into_iter().collect();
+    let present = all.iter().any(|dep| {
+        let op = dep.out_point();
+        let hash: [u8; 32] = op.tx_hash().unpack();
+        let index: u32 = op.index().unpack();
+        let dep_type: u8 = dep.dep_type().into();
+        // 同一个 outpoint 若被标成 dep_group，代码仍然加载不到，不能当成已经插入。
+        hash == wanted.tx_hash && index == wanted.index && dep_type == 0
+    });
+    if !present {
+        all.push(
+            CellDep::new_builder()
+                .out_point(packed_out_point(&wanted.tx_hash, wanted.index))
+                .dep_type(0u8)
+                .build(),
+        );
     }
-    bytes as u64 * SHANNONS_PER_BYTE
+    Ok(all.pack())
 }
 
 fn read_stdin_capped(max: usize) -> Result<Vec<u8>, ProcessError> {

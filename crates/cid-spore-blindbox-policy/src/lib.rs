@@ -9,7 +9,9 @@
 extern crate alloc;
 
 mod cobuild;
-pub use cobuild::{pack_transfer_spore_witness, WITNESS_LAYOUT_SIGHASH_ALL};
+pub use cobuild::{
+    pack_bytes, pack_table, pack_transfer_spore_witness, WITNESS_LAYOUT_SIGHASH_ALL,
+};
 
 use alloc::vec::Vec;
 use cid_intention_filter::{
@@ -19,11 +21,9 @@ use cid_intention_filter::{
 use cid_protocol::{CidArgs, CodecError, Script, XUDT_AMOUNT_LEN};
 
 /// 本 Process 的 CKB Intention 最低容量：600 CKB。协议本身没有统一地板。
-// Process-owned floor, not a CID protocol constant. A typical v1 payload
-// (process_type_hash + CidEntry with user_lock and BlindboxPayload) already
-// occupies ~269 CKB for tiny scripts; each extra lock-args byte adds 1 CKB.
-// 600 CKB leaves headroom for ordinary secp/blake160 user and beneficiary locks
-// while still enforcing capacity > occupied below.
+// Process-owned floor, not a CID protocol constant. Occupied capacity follows
+// the consensus molecule size (`occupied_shannons`), which is larger than a
+// raw args-length estimate. 600 CKB still covers an ordinary CKB Intention.
 pub const MIN_DEPOSIT_CAPACITY: u64 = 600_0000_0000;
 
 /// 与 testnet `min_fee_rate` 对齐的费率（shannons / kB）。
@@ -51,6 +51,66 @@ pub const SPORE_TYPE_CODE_HASH_MAINNET: [u8; 32] = [
     0x4a, 0x4d, 0xce, 0x1d, 0xf3, 0xdf, 0xff, 0xf7, 0xf8, 0xb2, 0xcd, 0x7d, 0xff, 0x73, 0x03, 0xdf,
     0x3b, 0x61, 0x50, 0xc9, 0x78, 0x8c, 0xb7, 0x5d, 0xcf, 0x67, 0x47, 0x24, 0x71, 0x32, 0xb9, 0xf5,
 ];
+
+/// Testnet Spore 代码 cell（0.2.2-beta.2，2026-11-25 重部署，data hash 不变）。
+/// `dep_type = code`。来源：spore-contract `docs/VERSIONS.md` 的 Current deployment。
+pub const SPORE_TESTNET_DEP_TX_HASH: [u8; 32] = [
+    0xe7, 0x1e, 0x3d, 0x37, 0x8a, 0xb5, 0x89, 0x68, 0x5c, 0xaf, 0xb9, 0xea, 0x7d, 0xa6, 0xbd, 0x42,
+    0xc9, 0xb0, 0xb7, 0x70, 0x01, 0x6d, 0x32, 0xb7, 0x27, 0xa1, 0xe4, 0x11, 0x8a, 0xc8, 0xd6, 0x80,
+];
+pub const SPORE_TESTNET_DEP_INDEX: u32 = 0;
+
+/// Mainnet Spore 代码 cell（0.2.2-beta.1）。`dep_type = code`。
+pub const SPORE_MAINNET_DEP_TX_HASH: [u8; 32] = [
+    0x96, 0xb1, 0x98, 0xfb, 0x5d, 0xdb, 0xd1, 0xee, 0xd5, 0x7e, 0xd6, 0x67, 0x06, 0x8f, 0x1f, 0x1e,
+    0x55, 0xd0, 0x79, 0x07, 0xb4, 0xc0, 0xdb, 0xd3, 0x86, 0x75, 0xa6, 0x9e, 0xa1, 0xb6, 0x98, 0x24,
+];
+pub const SPORE_MAINNET_DEP_INDEX: u32 = 0;
+
+/// Spore type 代码 cell 的 outpoint。assemble 在 draft 没带时补上这一格。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SporeCodeDep {
+    pub tx_hash: [u8; 32],
+    pub index: u32,
+}
+
+/// 按盒子 type 的 code hash 选择 testnet 或 mainnet 代码 cell。未知 hash 返回 `None`。
+pub fn spore_code_dep(type_code_hash: &[u8]) -> Option<SporeCodeDep> {
+    if type_code_hash == SPORE_TYPE_CODE_HASH_TESTNET {
+        Some(SporeCodeDep {
+            tx_hash: SPORE_TESTNET_DEP_TX_HASH,
+            index: SPORE_TESTNET_DEP_INDEX,
+        })
+    } else if type_code_hash == SPORE_TYPE_CODE_HASH_MAINNET {
+        Some(SporeCodeDep {
+            tx_hash: SPORE_MAINNET_DEP_TX_HASH,
+            index: SPORE_MAINNET_DEP_INDEX,
+        })
+    } else {
+        None
+    }
+}
+
+/// 共识 occupied，与 `CellOutput::occupied_capacity` 相同。
+///
+/// 容量字段 8 字节 + data 长度 + lock（32 + 1 + args）+ 可选 type（32 + 1 + args）。
+/// 不把 molecule 表头算进去；CKB 的 occupied 检查用的就是这个数。
+/// `type_args_len = None` 表示没有 type script。
+pub fn occupied_shannons(
+    lock_args_len: usize,
+    type_args_len: Option<usize>,
+    data_len: usize,
+) -> u64 {
+    let mut bytes = 8usize
+        .saturating_add(data_len)
+        .saturating_add(32)
+        .saturating_add(1)
+        .saturating_add(lock_args_len);
+    if let Some(n) = type_args_len {
+        bytes = bytes.saturating_add(32).saturating_add(1).saturating_add(n);
+    }
+    (bytes as u64).saturating_mul(100_000_000)
+}
 
 /// 写死的演示金库 lock。真实使用前必须改成运营方自己的 Script 并重新编译。
 pub fn treasury_lock() -> Script {
@@ -184,7 +244,7 @@ impl BlindboxPayload {
 /// 库存盒子是否满足转移前提（不检查是否 live，那是 assemble 的 HostQuery）。
 pub fn classify_box_cell(
     lock: &Script,
-    type_script: Option<(&[u8; 32], u8)>,
+    type_script: Option<TypeRef>,
     data: &[u8],
     expected_inventory: &ProcessLockArgs,
 ) -> Result<(), BoxCellError> {
@@ -198,10 +258,11 @@ pub fn classify_box_cell(
     {
         return Err(BoxCellError::NotInventory);
     }
-    let Some((code_hash, hash_type)) = type_script else {
+    let Some((code_hash, hash_type, type_args)) = type_script else {
         return Err(BoxCellError::NotSpore);
     };
-    if !is_spore_type(code_hash, hash_type) {
+    // Spore ID is the type args. The live script reads the first 32 bytes.
+    if !is_spore_type(code_hash, hash_type) || type_args.len() != 32 {
         return Err(BoxCellError::NotSpore);
     }
     if data.is_empty() {
@@ -250,7 +311,7 @@ pub fn classify_intention(
             if capacity < MIN_DEPOSIT_CAPACITY {
                 return FILTER_DEPOSIT_BELOW_MINIMUM;
             }
-            let occupied = (8 + 32 + 1 + lock.args.len() as u64) * 100_000_000;
+            let occupied = occupied_shannons(lock.args.len(), None, 0);
             if capacity <= occupied {
                 return FILTER_UNSUPPORTED_ASSET;
             }
@@ -474,9 +535,24 @@ mod tests {
             hash_type: 1,
             args: inv.encode().unwrap(),
         };
+        let spore_id = &[0x51u8; 32];
         assert_eq!(
-            classify_box_cell(&lock, Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)), &[1], &inv),
+            classify_box_cell(
+                &lock,
+                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
+                &[1],
+                &inv
+            ),
             Ok(())
+        );
+        assert_eq!(
+            classify_box_cell(
+                &lock,
+                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[1])),
+                &[1],
+                &inv
+            ),
+            Err(BoxCellError::NotSpore)
         );
         assert_eq!(
             classify_box_cell(&lock, None, &[1], &inv),
@@ -492,7 +568,7 @@ mod tests {
         assert_eq!(
             classify_box_cell(
                 &state_lock,
-                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[0x51u8; 32])),
                 &[1],
                 &inv
             ),
@@ -552,7 +628,12 @@ mod tests {
         };
         let data = alloc::vec![1; MAX_SPORE_DATA_LEN + 1];
         assert_eq!(
-            classify_box_cell(&lock, Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)), &data, &inv),
+            classify_box_cell(
+                &lock,
+                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[0x51u8; 32])),
+                &data,
+                &inv
+            ),
             Err(BoxCellError::DataTooLarge)
         );
     }
@@ -560,5 +641,23 @@ mod tests {
     #[test]
     fn fee_formula() {
         assert_eq!(fee_from_tx_molecule_len(1000), (1000 + 4) * FEE_RATE / 1000);
+    }
+
+    #[test]
+    fn spore_dep_follows_type_code_hash() {
+        let testnet = spore_code_dep(&SPORE_TYPE_CODE_HASH_TESTNET).unwrap();
+        assert_eq!(testnet.tx_hash, SPORE_TESTNET_DEP_TX_HASH);
+        assert_eq!(testnet.index, 0);
+        let mainnet = spore_code_dep(&SPORE_TYPE_CODE_HASH_MAINNET).unwrap();
+        assert_eq!(mainnet.tx_hash, SPORE_MAINNET_DEP_TX_HASH);
+        assert!(spore_code_dep(&[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn occupied_matches_consensus_formula() {
+        // lock args 1, no type, no data: 8 + 32 + 1 + 1.
+        assert_eq!(occupied_shannons(1, None, 0), 42 * 100_000_000);
+        // lock args 1, type args 32, data 10: 8 + 10 + 34 + 65.
+        assert_eq!(occupied_shannons(1, Some(32), 10), 117 * 100_000_000);
     }
 }

@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use cid_intention_filter::FILTER_ACCEPTED;
 use cid_protocol::{is_type_id_script, CidArgs, PROCESS_TYPE_HASH_LEN};
 use cid_spore_blindbox_policy::{
-    classify_box_cell, fee_from_tx_molecule_len, is_supported_script_hash_type,
-    payment_matches_treasury, spore_transfer_matches, BlindboxPayload, ProcessLockArgs,
+    classify_box_cell, fee_from_tx_molecule_len, occupied_shannons, payment_matches_treasury,
+    spore_transfer_matches, BlindboxPayload, ProcessLockArgs,
 };
 use ckb_cinnabar_verifier::{
     this_script_indices, this_script_pattern, Result, ScriptPattern, ScriptPlace, Verification,
@@ -19,8 +19,8 @@ use ckb_std::{
         prelude::{Entity, Unpack},
     },
     high_level::{
-        load_cell_capacity, load_cell_data, load_cell_lock, load_cell_type, load_input_out_point,
-        load_script, load_transaction,
+        load_cell, load_cell_capacity, load_cell_data, load_cell_lock, load_cell_type,
+        load_input_out_point, load_script, load_transaction,
     },
 };
 
@@ -45,10 +45,12 @@ fn verify_process() -> Result<Option<&'static str>> {
     let args = our_process_lock_args()?;
     if args.is_inventory() {
         match this_script_pattern(ScriptPlace::Lock)? {
+            // CKB 只在输入上跑 lock。纯 Create（没有本 lock 的输入）链上不会执行到这里，
+            // 所以运营方可以把新 Spore 锁进库存。若这一组只有输出、脚本仍被调用，也允许。
+            ScriptPattern::Create => Ok(None),
             ScriptPattern::Burn => verify_inventory_burn(),
-            ScriptPattern::Transfer | ScriptPattern::Create => {
-                Err(ProcessError::InventoryLock.into())
-            }
+            // 库存 lock 不能原样转给另一个同 lock 输出；离开库存只能走 Burn（digest）。
+            ScriptPattern::Transfer => Err(ProcessError::InventoryLock.into()),
         }
     } else {
         match this_script_pattern(ScriptPlace::Lock)? {
@@ -105,8 +107,28 @@ fn verify_lock_pair() -> Result<Option<&'static str>> {
     if in_data != out_data {
         return Err(ProcessError::ProcessPairInvalid.into());
     }
+    require_output_covers_occupied(output_indices[0])?;
     forbid_type_id_on_non_process_outputs(&in_hash)?;
     Ok(None)
+}
+
+/// 共识 occupied（与 assemble 相同）。容量等于 occupied 合法，低于则拒绝。
+fn require_output_covers_occupied(index: usize) -> Result<()> {
+    let cell = load_cell(index, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let data =
+        load_cell_data(index, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let cap =
+        load_cell_capacity(index, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let lock = cell.lock();
+    let type_args_len = cell
+        .type_()
+        .to_opt()
+        .map(|type_script| type_script.args().raw_data().len());
+    let occupied = occupied_shannons(lock.args().raw_data().len(), type_args_len, data.len());
+    if cap < occupied {
+        return Err(ProcessError::CapacityInsufficient.into());
+    }
+    Ok(())
 }
 
 /// 手续费只统计状态 lock 组（非库存 salt）。库存组把 Spore 容量转给受益人，不能算进 tx fee。
@@ -239,7 +261,8 @@ fn forbid_type_id_on_non_process_outputs(our_type_hash: &[u8; 32]) -> Result<()>
                 if &hash == our_type_hash {
                     let lock = load_cell_lock(i, Source::Output)
                         .map_err(|_| ProcessError::ProcessPairInvalid)?;
-                    if lock.code_hash() != process_script.code_hash() {
+                    // 同一个 TYPE_ID 只能留在状态 lock 上，不能挂到库存或其它输出。
+                    if lock.as_slice() != process_script.as_slice() {
                         return Err(ProcessError::TypeIdInvalid.into());
                     }
                 }
@@ -328,10 +351,6 @@ fn type_key(typ: &Option<Script>) -> Option<TypeKey> {
 
 fn type_ref(key: &TypeKey) -> cid_spore_blindbox_policy::TypeRef<'_> {
     (&key.code, key.hash_type, key.args.as_slice())
-}
-
-fn type_code_ref(key: &TypeKey) -> (&[u8; 32], u8) {
-    (&key.code, key.hash_type)
 }
 
 /// Non-inventory Process states of this binary, including other CID identities.
@@ -446,10 +465,9 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
         return Err(ProcessError::InventoryLock.into());
     }
     let box_type_key = type_key(&box_type);
-    let typ_code = box_type_key.as_ref().map(type_code_ref);
     classify_box_cell(
         &packed_to_script(&box_lock),
-        typ_code,
+        box_type_key.as_ref().map(type_ref),
         &box_data,
         &inventory,
     )
@@ -463,17 +481,9 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
             Err(ckb_std::error::SysError::IndexOutOfBound) => break,
             Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
         };
-        if lock.code_hash() == process_script.code_hash()
-            && lock.hash_type() == process_script.hash_type()
-        {
-            if let Ok(args) = ProcessLockArgs::decode(&lock.args().raw_data()) {
-                if args.cid_code_hash == expected_cid.cid_code_hash
-                    && args.cid_hash_type == expected_cid.cid_hash_type
-                {
-                    // 状态重建或库存输出（v1 禁止库存输出）
-                    continue;
-                }
-            }
+        // 只跳过重建后的那一个状态 cell。同 code hash 的库存输出不能混进来。
+        if lock.as_slice() == process_script.as_slice() {
+            continue;
         }
         let cap =
             load_cell_capacity(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
@@ -492,6 +502,7 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
             if payment_ok {
                 return Err(ProcessError::PaymentMismatch.into());
             }
+            require_output_covers_occupied(i)?;
             payment_ok = true;
             continue;
         }
@@ -508,9 +519,11 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
             if spore_ok {
                 return Err(ProcessError::SporeTransferInvalid.into());
             }
+            require_output_covers_occupied(i)?;
             spore_ok = true;
             continue;
         }
+        return Err(ProcessError::ProcessPairInvalid.into());
     }
     if !payment_ok {
         return Err(ProcessError::PaymentMismatch.into());
@@ -518,7 +531,6 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
     if !spore_ok {
         return Err(ProcessError::SporeTransferInvalid.into());
     }
-    let _ = is_supported_script_hash_type;
     Ok(None)
 }
 

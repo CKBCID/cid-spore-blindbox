@@ -96,7 +96,7 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 - 输入：Intention + Process 状态 + 该库存 Spore
 - 输出：重建后的状态（扣掉手续费）+ 货款（Intention 的全部 CKB，无 type、data 为空）到金库 + Spore（只改 lock 为受益人）。第一版 verify 要求整笔交易恰好 3 个输出，避免两笔 digest 共用一笔货款。
 - witness：Intention 和状态为空；库存输入为官方 Spore 0.2.2 所需的 CoBuild `WitnessLayout::SighashAll`，里面带 `TransferSpore`（spore_id、from=库存 lock、to=受益人 lock）。没有这个 action，主网和测试网上的 Spore type 都会拒绝交易。
-- cell_deps 从 draft 拷贝；本案例**不会**自动插入 Spore 的 code cell dep。testnet 当前代码 cell 为 `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0（2026-11-25 重部署，code_hash 不变），部署前再核对 [VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md)。
+- cell_deps 从 draft 拷贝，并且 **assemble 会补上 Spore 代码 cell**（按盒子的 code hash 选 testnet 或 mainnet，`dep_type=code`）。draft 里已经有同一个 outpoint 且 `dep_type=code` 时不重复插入。testnet 当前代码 cell 为 `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0（2026-11-25 重部署，code_hash 不变），mainnet 为 `0x96b198fb5ddbd1eed57ed667068f1f1e55d07907b4c0dbd38675a69ea1b69824` index 0。部署前再核对 [VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md)。
 
 失败且盒子不在（exit `42` `BoxNotLive`；只有连 draft 输入都查不到时才会落到 `36` HostQueryFailed）时：**不会退款**。后端应把这笔 Intention 隔离。用户等到 `TIMEOUT_BLOCKS = 10800` 后，自己授权 `TimeoutBurn`，按原样取回 CKB。
 
@@ -104,7 +104,7 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 
 ### 链上 `verify`
 
-与 assemble 的约束对齐，并额外卡住库存 lock 的花费方式：没有同时进行的合法状态 Transfer，就不能单独烧掉库存。
+与 assemble 的约束对齐，并额外卡住库存 lock 的花费方式：没有同时进行的合法状态 Transfer，就不能单独烧掉库存。库存 lock **允许 Create**（预铸时把 Spore 锁进来，不要求 TYPE_ID），**拒绝 Transfer**。状态 TYPE_ID 只能留在状态 lock 自己身上。输出容量低于 CKB occupied（8 + data + lock + 可选 type，不含分子表头）会被拒绝。
 
 ## 怎么用自建的官方 daemon 注册
 
@@ -115,7 +115,7 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 1. 按 CID v0.1.4 的方式部署本案例 Process 代码 cell（新的 code Type ID，不要覆盖已有 `cid_process_example`）。
 2. 创建一个 Process 状态 cell：lock 指向该 code Type ID，type 为 TYPE_ID，args 绑定你使用的 CID 部署。
 3. 把预铸的 Spore 转到库存 lock（同一 code，salt = `inv`）。
-4. 启动官方 daemon。testnet 可参考其后端仓库的 `examples/cid.testnet.toml`，并在静态 `[[cell_deps]]` 里**加上 Spore 的 code cell**。官方示例配置里通常只有 xUDT，没有 Spore；缺了这个 dep，digest 交易在链上会过不了 Spore 校验。
+4. 启动官方 daemon。testnet 可参考其后端仓库的 `examples/cid.testnet.toml`。官方示例配置里通常只有 xUDT，没有 Spore。assemble 会在漏配时自己补上 Spore 代码 cell；静态 `[[cell_deps]]` 里再写一份也可以，同一个 outpoint 不会插两次。
 5. 把状态身份和代码 Type ID 登记到本机 registry（默认需打开 `observe.api_bind`，一般为回环地址）：
 
 ```bash
@@ -167,7 +167,7 @@ make fmt
 make clippy
 cargo test            # 默认：政策与协议形态，不需要 ELF
 make build            # 编出 RISC-V ELF 到 build/release/
-make test             # 先 build，再跑含 ignored 的客户机测试
+make test             # 先 build，再跑 ignored 客户机测试和 FakeRpc VM 测试
 ```
 
 默认 `cargo test` 不会链接 RISC-V 合约。Guest 测试也可手动指定：
@@ -184,9 +184,13 @@ cargo test -- --include-ignored
 
 - `crates/cid-spore-blindbox-policy`：payload、库存 salt、金库 lock、filter 分类（无 HostQuery）
 - `contracts/cid_spore_blindbox_process`：SSRI Process 与链上 verify
-- `tests`：主机测试 + 需要 ELF 的 ignored 客户机测试
+- `tests`：主机测试、需要 ELF 的 ignored 客户机测试，以及 `vm` feature 下的 FakeRpc 测试（含 testnet Spore 二进制）
 - `docs/PLAN.md`：案例方案与已定决策
 
 ## 第一版明确不做
 
 随机开箱、digest 里 mint、自动查询盒子存活并退款、把 Spore 当作 Intention 资产、复用或原地替换 `cid_process_example`、改 CID lock / 官方后端协议。这些若要做，需要单独的 Process 政策，而不是悄悄改这一版。
+
+带 mutant 参数的 `content-type` 需要额外的 extension cell dep。第一版不插入这些 dep，这类盒子会被 Spore type 脚本拒绝。普通没有 mutant 的内容（例如 `text/plain`）可以转移。Cluster 仍不参与 transfer。
+
+FakeRpc 测试把仓库里的 testnet Spore 二进制（`tests/binaries/spore_testnet_0.2.2-beta.2`，只读拉取后核对过 data hash）放进交易，跑通一笔 digest：Process lock 与这份 Spore type 都是 exit 0，CoBuild `TransferSpore` 被该二进制接受。测试不向节点提交交易。mainnet 那份二进制没有执行。演示金库是占位 lock，VM 里解析不了它的代码 cell，测试会跳过这个 lock 组；Process 仍然按字节检查货款输出。纯 Create（只有库存 lock 输出、没有对应输入）在 CKB 上不会执行 lock，VM 同样组不出这个 lock 组。

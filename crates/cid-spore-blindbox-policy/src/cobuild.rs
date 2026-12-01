@@ -16,6 +16,8 @@ pub const WITNESS_LAYOUT_SIGHASH_ALL: u32 = 0xFF00_0001;
 pub const SPORE_ACTION_TRANSFER: u32 = 1;
 
 pub fn pack_bytes(data: &[u8]) -> Vec<u8> {
+    // Molecule `vector Bytes <byte>`: the uint32 is the item count, not a
+    // full-size header. Empty bytes are four zero bytes.
     let mut out = Vec::with_capacity(4 + data.len());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out.extend_from_slice(data);
@@ -51,25 +53,10 @@ pub fn pack_union(item_id: u32, inner: &[u8]) -> Vec<u8> {
 }
 
 pub fn pack_dynvec(items: &[Vec<u8>]) -> Vec<u8> {
-    let header = 4 + 4 + 4 * items.len();
-    let mut total = header as u32;
-    let mut offsets = Vec::with_capacity(items.len());
-    for item in items {
-        offsets.push(total);
-        total = total
-            .checked_add(item.len() as u32)
-            .expect("molecule dynvec overflow");
-    }
-    let mut out = Vec::with_capacity(total as usize);
-    out.extend_from_slice(&total.to_le_bytes());
-    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-    for offset in offsets {
-        out.extend_from_slice(&offset.to_le_bytes());
-    }
-    for item in items {
-        out.extend_from_slice(item);
-    }
-    out
+    // Molecule `vector` has no item-count field. The header is the full size
+    // plus one offset per item, same as a table. An empty vector is `04 00 00 00`.
+    let fields: Vec<&[u8]> = items.iter().map(Vec::as_slice).collect();
+    pack_table(&fields)
 }
 
 fn pack_address(script: &[u8]) -> Vec<u8> {
@@ -113,6 +100,25 @@ pub fn pack_transfer_spore_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_count_does_not_include_header() {
+        assert_eq!(pack_bytes(&[]), [0, 0, 0, 0]);
+        assert_eq!(pack_bytes(&[0xAB]), [1, 0, 0, 0, 0xAB]);
+    }
+
+    #[test]
+    fn dynvec_has_no_count_field() {
+        assert_eq!(pack_dynvec(&[]), [4, 0, 0, 0]);
+        let one = pack_dynvec(&[alloc::vec![0xAA, 0xBB]]);
+        assert_eq!(
+            u32::from_le_bytes(one[0..4].try_into().unwrap()) as usize,
+            one.len()
+        );
+        // one offset, so the first (only) offset is 8, not a count of 1.
+        assert_eq!(u32::from_le_bytes(one[4..8].try_into().unwrap()), 8);
+        assert_eq!(&one[8..], &[0xAA, 0xBB]);
+    }
 
     #[test]
     fn sighash_all_witness_starts_with_layout_id() {

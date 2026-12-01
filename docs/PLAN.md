@@ -148,13 +148,14 @@ CID 本身只做一件事：把用户的承诺（一笔纯 CKB，或标准 16 �
 - 盲盒 **不能** 锁在 CID lock 下。CID 不认 Spore 这类资产；就算生造进去，花费时也会是 29。
 - 后端是 keyless 的，提交的交易不能再要一枚运营方私钥去解盲盒。因此盲盒的 lock 必须能在这笔 digest 里、在没有 secp 签名的情况下被花费。
 - 盲盒应是已经铸造好的 Spore：`type.hash_type = data1`，`type.code_hash = SPORE_TYPE_DATA_HASH`，`type.args = SPORE_ID`，data 为 content-type / content / 可选 cluster_id。转移时，按 Spore 文档：输入里要有这个 Spore，输出里还要有同一个 Spore ID，**type 与 data 保持不变，只改 lock**。同一笔交易里，同一个 Spore 不要同时做 transfer 和 melt。
-- 交易的 cell_deps 必须带上 Spore type 脚本的代码依赖。第一版 assemble **只拷贝 draft 里已有的 cell_deps，不会自动插入 Spore 代码 cell**。必须在自建 daemon 的静态 `[[cell_deps]]` 里配置，或保证 draft 已经带上该依赖。不要假设官方 testnet 示例配置已经带了 Spore——`examples/cid.testnet.toml` 里目前只有官方 xUDT。
+- 交易的 cell_deps 必须带上 Spore type 脚本的代码依赖。assemble 会按盒子的 code hash 补上当前 testnet 或 mainnet 代码 cell（`dep_type=code`）；draft 里已经有同一个 outpoint 且 `dep_type=code` 时不重复插入。同一个 outpoint 若只是 dep_group，代码仍然加载不到，assemble 仍会补一条 code dep。daemon 静态 `[[cell_deps]]` 可以再带一份，但不再是唯一来源。不要假设官方 testnet 示例配置已经带了 Spore——`examples/cid.testnet.toml` 里目前只有官方 xUDT。
 
 Testnet 上的脚本身份以 [spore-contract VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md) 的 *Current Spore and Cluster deployment* 为准（同一套 0.2.2-beta.2 二进制曾在 2026-11-25 以新的 outpoint 重新部署，code_hash / data hash 不变）。部署前请再核对该页。当前记录为：
 
 | 角色（按文档常见排序，部署前请再对一次官方页面） | code_hash | 代码 outpoint |
 |--------------------------------------------------|-----------|----------------|
 | Spore type（testnet） | `0x685a60219309029d01310311dba953d67029170ca4848a4ff638e57002130a0d` | `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0，`dep_type=code`，`hash_type=data1` |
+| Spore type（mainnet） | `0x4a4dce1df3dffff7f8b2cd7dff7303df3b6150c9788cb75dcf6747247132b9f5` | `0x96b198fb5ddbd1eed57ed667068f1f1e55d07907b4c0dbd38675a69ea1b69824` index 0，`dep_type=code`，`hash_type=data1` |
 | Cluster type（testnet） | `0x0bbe768b519d8ea7b96d58f1182eb7e6ef96c541fbd9526975077ee09f049058` | `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 1，`dep_type=code`，`hash_type=data1` |
 
 第一版不依赖 Cluster。部署或组交易前，用上述页面再核对一次，不要只抄本文。
@@ -221,7 +222,7 @@ SSRI 方法名、filter 线格式、reason 编号是 Process 协议的一部分�
 
 ### 8.3 `Process.assemble`
 
-后端草稿里通常只有：本批 Intention 的 outpoint + 当前 Process 状态 outpoint，以及本 tick 的代码依赖。本 Process 要在返回的完整交易里自己补上盲盒输入、付款输出、Spore 转移输出、状态重建和按输入条数对齐的空 witness。Spore 代码依赖不由 assemble 自动插入，需要出现在 draft / daemon 静态 `[[cell_deps]]` 里并被一并拷贝。
+后端草稿里通常只有：本批 Intention 的 outpoint + 当前 Process 状态 outpoint，以及本 tick 的代码依赖。本 Process 要在返回的完整交易里自己补上盲盒输入、付款输出、Spore 转移输出、状态重建、库存输入上的 CoBuild `TransferSpore` witness，以及（draft 里还没有时）Spore 代码 cell。
 
 assemble 里 **可以** 使用 HostQuery（`find_cell_by_out_point` 等，见 SSRI 文档；后端 live 路径会注入 `RpcHostQuery`，单次 10 秒超时）。建议检查：
 
@@ -233,8 +234,8 @@ assemble 里 **可以** 使用 HostQuery（`find_cell_by_out_point` 等，见 SS
    - inputs：Intention、Process 状态、该盲盒 Spore（以及本 Process 明确允许的、不需要签名的费用来源——第一版建议不要再加第三方资金输入）；
    - outputs：重建后的 Process 状态（同一 TYPE_ID、同一 lock，含同一 lock args）、受益人的 Spore（同一 type、同一 data、同一容量、lock 换成 payload 里的受益人）、付款到达约定金库 lock 的 CKB 输出；
    - 矿工费从 Process 状态容量扣除，不要去削 Spore 的容量（转移应保持 Spore 除 lock 以外的字段不变）；若手续费会把状态打到 occupied 以下，assemble 失败；
-   - witnesses 与 inputs 等长，库存与 CID、状态这些无签名输入用空 witness。
-6. 把 Spore 代码 cell 放进 daemon 静态 `[[cell_deps]]`（或 draft）。assemble 只拷贝 draft 已有的 deps，不会自己补。不要依赖后端事后改交易。
+   - witnesses 与 inputs 等长。Intention 和状态用空 witness；库存输入是一条 `WitnessLayout::SighashAll`，里面只有一个 `TransferSpore`（spore_id、from=库存 lock、to=受益人 lock）。
+6. Spore 代码 cell 由 assemble 补进返回交易（已存在同一 outpoint 且 `dep_type=code` 则不重复）。daemon 静态 `[[cell_deps]]` 可选。不要依赖后端事后改交易。
 
 HostQuery 的目录里有找活细胞、找头、indexer `get_cells`，**没有**「查询某 OutPoint 是被哪笔交易花费、输出给了谁」的接口。因此 assemble 能判断盒子在不在，不能在 SSRI 里可靠区分「已经交给该受益人」还是「被别人拿走」。见第 10 节。
 
@@ -247,7 +248,7 @@ HostQuery 的目录里有找活细胞、找头、indexer `get_cells`，**没有*
 **状态 cell 那一组（Transfer，1 入 1 出）**
 
 - 输入输出都是本状态 lock，args 字节一致；
-- 两侧都是同一个 TYPE_ID type script hash，且这个 Type ID 不得出现在非 Process lock 的输出上；
+- 两侧都是同一个 TYPE_ID type script hash，且这个 Type ID 不得出现在状态 lock 以外的输出上（按完整 lock 脚本比较，不只看 code hash）；
 - 存在恰好一个本 Process 的 CID Intention，且走 digest_ok；
 - 付款输出到约定金库，金额与 Intention 的 CKB 容量规则一致（需扣什么、是否允许手续费缺口，要在本 Process 政策里写死，并与 assemble 一致）；
 - 目标 Spore 作为输入被花费，对应输出锁到该 Intention payload 的受益人，type / data / capacity 不变；
@@ -255,10 +256,11 @@ HostQuery 的目录里有找活细胞、找头、indexer `get_cells`，**没有*
 
 **库存 lock 那一组（盒子离开 Process lock）**
 
-- 仅当同一笔交易里存在上述合法的状态 Transfer 时才允许；
+- 仅当同一笔交易里存在上述合法的状态 Transfer 时才允许 Burn；
 - 输入必须是本库存 salt 下的 Spore；
 - 输出必须把同一 Spore ID 交给本批 Intention 的受益人，而不是任意地址；
-- 禁止没有对应付款 Intention、却把库存提走的交易。
+- 禁止没有对应付款 Intention、却把库存提走的交易；
+- Create 允许：预铸交易要把新 Spore 锁进库存 lock。CKB 只在输入上执行 lock，纯输出不会跑到这一支；若脚本仍被调用且只有输出，也放行。这一步不要求 TYPE_ID，mint 规则由 Spore type 自己检查。Transfer（库存 lock 原样出现在输出）拒绝。
 
 错误码方面：示例 Process 的 30–41 是它自己的编号，自定义 Process 可以沿用相近语义，但案例文档不要把 34、38 等写成「CID lock 的错误码」。CID lock 自己的码在 `protocol/src/lib.rs`（例如 29 是不支持的 Intention 资产类型）。本 Process 的退出码只要稳定、在文档里列清即可。
 
@@ -325,7 +327,7 @@ Dapp 在用户签字创建 Intention **之前**，应先查目标 OutPoint 是�
 
 1. 在 testnet 部署本 Process 代码与状态（新 Type ID），按官方 CID v0.1.4 身份绑定 lock args。
 2. 铸造 1–2 个内容很小的 Spore（注意 occupied 容量），锁进库存 lock。
-3. 本地启动官方 daemon，loopback 登记本 Process。静态 `[[cell_deps]]` **必须**加上 Spore 代码 cell。assemble 不会在漏配时补上这个 dep。
+3. 本地启动官方 daemon，loopback 登记本 Process。静态 `[[cell_deps]]` 可以加上 Spore 代码 cell；漏配时 assemble 会补上当前部署的 outpoint。
 4. 用自备工具创建一笔纯 CKB Intention：payload 为受益人 + 仍活着的盒子 OutPoint，User Lock 为付款人。
 5. 等后端提交 digest。预期：同一笔交易里盒子转到受益人，付款到金库，状态重建。用浏览器或节点核对三个输出，而不是只看后端日志。
 6. 再对**同一个已经花掉的 OutPoint** 创建第二笔 Intention。预期：filter 若只看 payload 形态仍可能接受；assemble 失败；Intention 继续活着；**不应**出现自动退款。Dapp 要能把「已隔离、需等待超时或停止再付」显示出来。
