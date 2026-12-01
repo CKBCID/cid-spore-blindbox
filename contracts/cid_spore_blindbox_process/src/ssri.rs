@@ -15,6 +15,7 @@ use cid_intention_filter::{
 use cid_protocol::{is_type_id_script, CidArgs};
 use cid_spore_blindbox_policy::{
     classify_box_cell, fee_from_tx_molecule_len, treasury_lock, BlindboxPayload, ProcessLockArgs,
+    MAX_SPORE_DATA_LEN,
 };
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
 use ckb_std::ckb_types::packed::{
@@ -128,7 +129,7 @@ pub fn assemble_handler(
         .map_err(|_| ProcessError::BeneficiaryMissing)?;
 
     let box_op = packed_out_point(&payload.box_out_point.tx_hash, payload.box_out_point.index);
-    let box_cell = host::get_live_box(&box_op)?;
+    let mut box_cell = host::get_live_box(&box_op)?;
     let process_lock = process.output.lock();
     let process_code: [u8; 32] = process_lock.code_hash().unpack();
     let process_ht: u8 = process_lock.hash_type().into();
@@ -155,7 +156,14 @@ pub fn assemble_handler(
     )
     .map_err(|_| ProcessError::InventoryLock)?;
 
+    if box_cell.data.len() > MAX_SPORE_DATA_LEN {
+        return Err(ProcessError::SporeTransferInvalid);
+    }
+
     let beneficiary = packed_script(&payload.beneficiary)?;
+    if beneficiary.code_hash() == process_lock.code_hash() {
+        return Err(ProcessError::BeneficiaryMissing);
+    }
     let treasury = packed_script(&treasury_lock())?;
 
     let mut inputs: Vec<CellInput> = raw.inputs().into_iter().collect();
@@ -175,6 +183,7 @@ pub fn assemble_handler(
     if box_cap < spore_occupied {
         return Err(ProcessError::CapacityInsufficient);
     }
+    let spore_data = core::mem::take(&mut box_cell.data);
     let payment_out = CellOutput::new_builder()
         .capacity(pack_u64(intention_cap))
         .lock(treasury)
@@ -196,14 +205,10 @@ pub fn assemble_handler(
                     .pack(),
                 )
                 .outputs_data(
-                    vec![
-                        process.data.clone(),
-                        Vec::<u8>::new(),
-                        box_cell.data.clone(),
-                    ]
-                    .into_iter()
-                    .map(Bytes::from)
-                    .pack(),
+                    vec![process.data.clone(), Vec::<u8>::new(), spore_data.clone()]
+                        .into_iter()
+                        .map(Bytes::from)
+                        .pack(),
                 )
                 .build(),
         )
@@ -211,6 +216,7 @@ pub fn assemble_handler(
         .build();
 
     let fee = fee_from_tx_molecule_len(first.as_slice().len() as u64);
+    drop(first);
     let process_cap: u64 = process.output.capacity().unpack();
     let occupied = occupied_capacity_shannons(&process.output, process.data.len());
     let recreate_cap = process_cap
@@ -235,14 +241,10 @@ pub fn assemble_handler(
                 .inputs(inputs.pack())
                 .outputs(vec![recreate, payment_out, spore_out].pack())
                 .outputs_data(
-                    vec![
-                        process.data.clone(),
-                        Vec::<u8>::new(),
-                        box_cell.data.clone(),
-                    ]
-                    .into_iter()
-                    .map(Bytes::from)
-                    .pack(),
+                    vec![process.data.clone(), Vec::<u8>::new(), spore_data.clone()]
+                        .into_iter()
+                        .map(Bytes::from)
+                        .pack(),
                 )
                 .build(),
         )

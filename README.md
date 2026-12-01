@@ -63,7 +63,7 @@ code_hash = 0x71 重复 32 字节，hash_type = 1，args = "treasury"
 
 正式收资金前，**必须改成你自己的金库 lock 并重新编译、部署 Process**。状态 cell 只出矿工费，货款不会并进状态容量。手续费按 `(molecule_len + 4) * FEE_RATE / 1000`，`FEE_RATE = 1000`。
 
-Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一笔交易里既转移又熔掉同一个 Spore。
+Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一笔交易里既转移又熔掉同一个 Spore。第一版库存 data 上限是 128 KiB（政策常量 `MAX_SPORE_DATA_LEN`）：合约默认堆约 516 KiB，装不下完整 500 KB 的 Spore 内容。请预铸较小的盒子。
 
 ## filter / assemble / verify
 
@@ -85,7 +85,7 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 | 5 | 低于最低存款 | 可走自动退款 |
 | 6 | payload 解不开 / 字段不合法 | 可走自动退款 |
 
-**没有 reason 7，也不会把「盒子已被花费」写成 4–7。** 一份形态正确、只是目标 OutPoint 已经不在的 Intention，filter 仍然给 0。这是第一版的明确决策：不为查活盒子去给 filter 加 HostQuery。
+**没有 reason 7，也不会把「盒子已被花费」写成 4–7。** 一份形态正确、只是目标 OutPoint 已经不在的 Intention，filter 仍然给 0。这是第一版的明确决策：不为查活盒子去给 filter 加 HostQuery。lock args 超过 2048 字节会在解码前被判为 reason 6，避免单个超大 payload 把整桶 filter 撑爆。
 
 ### `Process.assemble`
 
@@ -143,8 +143,8 @@ Spore 的 code_hash 请在真正部署前再核对 [官方 Deployed Info](https:
 
 因此：
 
-- 盒子还在，但 payload 解不开、存款不足：filter 给出 reason 5 或 6，官方 daemon 会尝试走 DigestIncompatible 自动退款。链上 CID lock 只会退它认的资产（纯 CKB 或标准 xUDT）。第一版本来就只接受纯 CKB，所以这条路径退的是 CKB。
-- 资产形态不对（例如误把 xUDT 或带 data 的 cell 锁进来）：filter 给出 reason 4。daemon 可能尝试退款，但 CID lock 不会花费它不认的资产，TimeoutBurn 同样花不掉。这类 Intention 等于锁死，Dapp 不应把它写成「会自动退回」。
+- 盒子还在，但 payload 解不开、存款不足：filter 给出 reason 5 或 6。**reason 4–7 只决定官方 daemon 会不会尝试提交 DigestIncompatible 退款交易**；链上是否退得成，仍由 CID lock 自己的规则决定。CID 认纯 CKB，以及数量合法的标准 xUDT。第一版 Process 本身只接受纯 CKB，所以 reason 5/6 这条路径退的是 CKB。
+- 资产形态不对：filter 给出 reason 4，daemon 仍可能尝试退款。若误锁的是数量合法的标准 xUDT，CID **可以**把它退回 user_lock。若是 Spore 或 data 非空的未类型 cell 等 CID 不认的资产，退款和 TimeoutBurn 都花不掉，这类 Intention 等于锁死，Dapp 不应写成「会自动退回」。
 - 盒子已经被消耗：filter 仍接受（reason 0），assemble 失败，daemon 应隔离而**不会**走 4–7 自动退款。Intention 继续锁在 CID lock 下，直到用户超时自取。Dapp 必须把这种状态显示成「已隔离，等超时」，而不是「已自动退款」。
 
 ### 观察路径（必做）

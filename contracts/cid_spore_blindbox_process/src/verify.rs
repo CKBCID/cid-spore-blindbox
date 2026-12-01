@@ -334,10 +334,9 @@ fn type_code_ref(key: &TypeKey) -> (&[u8; 32], u8) {
     (&key.code, key.hash_type)
 }
 
-/// Non-inventory Process states that share this binary and CID identity.
+/// Non-inventory Process states of this binary, including other CID identities.
 fn count_peer_states() -> Result<usize> {
     let ours = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
-    let expected = our_process_lock_args()?;
     let mut n = 0usize;
     for i in 0.. {
         let lock = match load_cell_lock(i, Source::Input) {
@@ -352,11 +351,6 @@ fn count_peer_states() -> Result<usize> {
             continue;
         };
         if args.is_inventory() {
-            continue;
-        }
-        if args.cid_code_hash != expected.cid_code_hash
-            || args.cid_hash_type != expected.cid_hash_type
-        {
             continue;
         }
         n = n.checked_add(1).ok_or(ProcessError::ProcessPairInvalid)?;
@@ -449,9 +443,17 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
             Err(ckb_std::error::SysError::IndexOutOfBound) => break,
             Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
         };
-        if lock.code_hash() == process_script.code_hash() {
-            // skip Process recreate (and any inventory outputs, which v1 forbids)
-            continue;
+        if lock.code_hash() == process_script.code_hash()
+            && lock.hash_type() == process_script.hash_type()
+        {
+            if let Ok(args) = ProcessLockArgs::decode(&lock.args().raw_data()) {
+                if args.cid_code_hash == expected_cid.cid_code_hash
+                    && args.cid_hash_type == expected_cid.cid_hash_type
+                {
+                    // 状态重建或库存输出（v1 禁止库存输出）
+                    continue;
+                }
+            }
         }
         let cap =
             load_cell_capacity(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;

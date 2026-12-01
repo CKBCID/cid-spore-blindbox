@@ -29,6 +29,13 @@ pub const FEE_RATE: u64 = 1000;
 /// 库存 lock 的 instance salt。状态 cell 必须使用不同的 salt，避免并组。
 pub const INVENTORY_SALT: &[u8] = b"inv";
 
+/// v1 上限。cinnabar 默认动态堆约 516 KiB，assemble/verify 会短暂持有内容副本。
+/// 完整 500 KB Spore 内容不受这一版支持；预铸库存请把 data 控制在此长度以内。
+pub const MAX_SPORE_DATA_LEN: usize = 128 * 1024;
+
+/// filter 在分子解码前拒绝过长的 CID lock args，避免单个 Intention 把整桶 filter 撑爆。
+pub const MAX_INTENTION_LOCK_ARGS_LEN: usize = 2048;
+
 /// Testnet Spore type 脚本 data hash（`hash_type = data1`）。
 /// 部署前请再对一次 <https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol>。
 pub const SPORE_TYPE_CODE_HASH_TESTNET: [u8; 32] = [
@@ -197,6 +204,9 @@ pub fn classify_box_cell(
     if data.is_empty() {
         return Err(BoxCellError::EmptyData);
     }
+    if data.len() > MAX_SPORE_DATA_LEN {
+        return Err(BoxCellError::DataTooLarge);
+    }
     Ok(())
 }
 
@@ -206,6 +216,7 @@ pub enum BoxCellError {
     NotInventory,
     NotSpore,
     EmptyData,
+    DataTooLarge,
 }
 
 /// 只根据 Intention 自身做业务分类。不查询目标 OutPoint 是否 live。
@@ -215,6 +226,9 @@ pub fn classify_intention(
     type_script: Option<(&[u8; 32], u8)>,
     data: &[u8],
 ) -> i8 {
+    if lock.args.len() > MAX_INTENTION_LOCK_ARGS_LEN {
+        return FILTER_MALFORMED_DIGEST;
+    }
     let Ok(cid) = CidArgs::decode(&lock.args) else {
         return FILTER_MALFORMED_DIGEST;
     };
@@ -510,6 +524,34 @@ mod tests {
             Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
             &[8],
         ));
+    }
+
+    #[test]
+    fn oversized_lock_args_are_malformed() {
+        let lock = Script {
+            code_hash: [0xC1; 32],
+            hash_type: SCRIPT_HASH_TYPE_TYPE,
+            args: alloc::vec![0; MAX_INTENTION_LOCK_ARGS_LEN + 1],
+        };
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+            FILTER_MALFORMED_DIGEST
+        );
+    }
+
+    #[test]
+    fn oversized_box_data_is_rejected() {
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        let lock = Script {
+            code_hash: [0xAA; 32],
+            hash_type: 1,
+            args: inv.encode().unwrap(),
+        };
+        let data = alloc::vec![1; MAX_SPORE_DATA_LEN + 1];
+        assert_eq!(
+            classify_box_cell(&lock, Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)), &data, &inv),
+            Err(BoxCellError::DataTooLarge)
+        );
     }
 
     #[test]
