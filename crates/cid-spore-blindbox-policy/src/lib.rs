@@ -8,6 +8,9 @@
 
 extern crate alloc;
 
+mod cobuild;
+pub use cobuild::{pack_transfer_spore_witness, WITNESS_LAYOUT_SIGHASH_ALL};
+
 use alloc::vec::Vec;
 use cid_intention_filter::{
     FILTER_ACCEPTED, FILTER_DEPOSIT_BELOW_MINIMUM, FILTER_MALFORMED_DIGEST,

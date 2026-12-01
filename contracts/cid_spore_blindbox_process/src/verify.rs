@@ -390,6 +390,26 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
     let inventory =
         ProcessLockArgs::inventory(expected_cid.cid_code_hash, expected_cid.cid_hash_type);
     let process_script = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let process_code: [u8; 32] = process_script.code_hash().unpack();
+    if payload.beneficiary.code_hash == process_code {
+        return Err(ProcessError::BeneficiaryMissing.into());
+    }
+    let mut output_count = 0usize;
+    for i in 0.. {
+        match load_cell_capacity(i, Source::Output) {
+            Ok(_) => {
+                output_count = output_count
+                    .checked_add(1)
+                    .ok_or(ProcessError::ProcessPairInvalid)?;
+            }
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        }
+    }
+    // assemble 只产出：状态、货款、Spore。禁止其它输出被用来分摊货款。
+    if output_count != 3 {
+        return Err(ProcessError::ProcessPairInvalid.into());
+    }
 
     let mut box_input = None;
     for i in 0.. {

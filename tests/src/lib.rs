@@ -350,6 +350,13 @@ mod guest {
         assert_eq!(assembled.inputs.len(), 3, "intention + state + box");
         assert_eq!(assembled.outputs.len(), 3);
         assert_eq!(assembled.witnesses.len(), 3);
+        let cobuild: Vec<u8> = assembled.witnesses[2].raw_data().to_vec();
+        assert_eq!(
+            &cobuild[..4],
+            &cid_spore_blindbox_policy::WITNESS_LAYOUT_SIGHASH_ALL.to_le_bytes()
+        );
+        assert!(assembled.witnesses[0].raw_data().is_empty());
+        assert!(assembled.witnesses[1].raw_data().is_empty());
 
         let payment = &assembled.outputs[1];
         let treasury = treasury_lock();

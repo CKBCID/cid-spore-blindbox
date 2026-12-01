@@ -94,9 +94,9 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 成功时交易形态是：
 
 - 输入：Intention + Process 状态 + 该库存 Spore
-- 输出：重建后的状态（扣掉手续费）+ 货款（Intention 的全部 CKB，无 type、data 为空）到金库 + Spore（只改 lock 为受益人）
-- 每个输入一个空 witness
-- cell_deps 从 draft 拷贝；本案例**不会**自动插入 Spore 的 code cell dep
+- 输出：重建后的状态（扣掉手续费）+ 货款（Intention 的全部 CKB，无 type、data 为空）到金库 + Spore（只改 lock 为受益人）。第一版 verify 要求整笔交易恰好 3 个输出，避免两笔 digest 共用一笔货款。
+- witness：Intention 和状态为空；库存输入为官方 Spore 0.2.2 所需的 CoBuild `WitnessLayout::SighashAll`，里面带 `TransferSpore`（spore_id、from=库存 lock、to=受益人 lock）。没有这个 action，主网和测试网上的 Spore type 都会拒绝交易。
+- cell_deps 从 draft 拷贝；本案例**不会**自动插入 Spore 的 code cell dep。testnet 当前代码 cell 为 `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0（2026-11-25 重部署，code_hash 不变），部署前再核对 [VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md)。
 
 失败且盒子不在（exit `42` `BoxNotLive`；只有连 draft 输入都查不到时才会落到 `36` HostQueryFailed）时：**不会退款**。后端应把这笔 Intention 隔离。用户等到 `TIMEOUT_BLOCKS = 10800` 后，自己授权 `TimeoutBurn`，按原样取回 CKB。
 

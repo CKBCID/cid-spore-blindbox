@@ -14,8 +14,8 @@ use cid_intention_filter::{
 };
 use cid_protocol::{is_type_id_script, CidArgs};
 use cid_spore_blindbox_policy::{
-    classify_box_cell, fee_from_tx_molecule_len, treasury_lock, BlindboxPayload, ProcessLockArgs,
-    MAX_SPORE_DATA_LEN,
+    classify_box_cell, fee_from_tx_molecule_len, pack_transfer_spore_witness, treasury_lock,
+    BlindboxPayload, ProcessLockArgs, MAX_SPORE_DATA_LEN,
 };
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
 use ckb_std::ckb_types::packed::{
@@ -168,8 +168,28 @@ pub fn assemble_handler(
 
     let mut inputs: Vec<CellInput> = raw.inputs().into_iter().collect();
     inputs.push(CellInput::new_builder().previous_output(box_op).build());
-    let input_count = inputs.len();
-    let empty_witnesses = || -> Vec<Bytes> { (0..input_count).map(|_| Bytes::default()).collect() };
+    let typ = box_cell
+        .output
+        .type_()
+        .to_opt()
+        .ok_or(ProcessError::SporeTransferInvalid)?;
+    let typ_args = typ.args().raw_data();
+    if typ_args.len() != 32 {
+        return Err(ProcessError::SporeTransferInvalid);
+    }
+    let mut spore_id = [0u8; 32];
+    spore_id.copy_from_slice(&typ_args);
+    let script_hash: [u8; 32] = typ.calc_script_hash().unpack();
+    let cobuild = pack_transfer_spore_witness(
+        &[0u8; 32],
+        &script_hash,
+        &spore_id,
+        box_cell.output.lock().as_slice(),
+        beneficiary.as_slice(),
+    );
+    // One SighashAll among input witnesses; put it on the inventory input (last).
+    let mut witnesses: Vec<Bytes> = (0..inputs.len()).map(|_| Bytes::default()).collect();
+    *witnesses.last_mut().ok_or(ProcessError::InventoryLock)? = Bytes::from(cobuild);
 
     let intention_cap: u64 = capacity;
     let spore_out = box_cell
@@ -189,6 +209,9 @@ pub fn assemble_handler(
         .lock(treasury)
         .build();
 
+    // Size the fee with empty Spore data so the guest does not hold two full
+    // 128 KiB serializations at once. Molecule Bytes is 4 + payload, so the
+    // real transaction is exactly spore_data.len() bytes longer.
     let first = Transaction::new_builder()
         .raw(
             RawTransaction::new_builder()
@@ -205,17 +228,21 @@ pub fn assemble_handler(
                     .pack(),
                 )
                 .outputs_data(
-                    vec![process.data.clone(), Vec::<u8>::new(), spore_data.clone()]
+                    vec![process.data.clone(), Vec::<u8>::new(), Vec::<u8>::new()]
                         .into_iter()
                         .map(Bytes::from)
                         .pack(),
                 )
                 .build(),
         )
-        .witnesses(empty_witnesses().pack())
+        .witnesses(witnesses.clone().pack())
         .build();
 
-    let fee = fee_from_tx_molecule_len(first.as_slice().len() as u64);
+    let fee = fee_from_tx_molecule_len(
+        (first.as_slice().len() as u64)
+            .checked_add(spore_data.len() as u64)
+            .ok_or(ProcessError::CapacityInsufficient)?,
+    );
     drop(first);
     let process_cap: u64 = process.output.capacity().unpack();
     let occupied = occupied_capacity_shannons(&process.output, process.data.len());
@@ -248,7 +275,7 @@ pub fn assemble_handler(
                 )
                 .build(),
         )
-        .witnesses(empty_witnesses().pack())
+        .witnesses(witnesses.pack())
         .build();
     Ok(tx.as_slice().to_vec())
 }

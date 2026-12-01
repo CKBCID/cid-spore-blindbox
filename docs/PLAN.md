@@ -150,12 +150,12 @@ CID 本身只做一件事：把用户的承诺（一笔纯 CKB，或标准 16 �
 - 盲盒应是已经铸造好的 Spore：`type.hash_type = data1`，`type.code_hash = SPORE_TYPE_DATA_HASH`，`type.args = SPORE_ID`，data 为 content-type / content / 可选 cluster_id。转移时，按 Spore 文档：输入里要有这个 Spore，输出里还要有同一个 Spore ID，**type 与 data 保持不变，只改 lock**。同一笔交易里，同一个 Spore 不要同时做 transfer 和 melt。
 - 交易的 cell_deps 必须带上 Spore type 脚本的代码依赖。第一版 assemble **只拷贝 draft 里已有的 cell_deps，不会自动插入 Spore 代码 cell**。必须在自建 daemon 的静态 `[[cell_deps]]` 里配置，或保证 draft 已经带上该依赖。不要假设官方 testnet 示例配置已经带了 Spore——`examples/cid.testnet.toml` 里目前只有官方 xUDT。
 
-Testnet 上的脚本身份以 Nervos 文档 [Spore Protocol Scripts](https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol) 的 Deployed Info 为准。该页给出了两套 testnet 部署（先 Spore、后 Cluster 是常见排版，但页面表格本身标题较弱）。当前文档中的 testnet 值为：
+Testnet 上的脚本身份以 [spore-contract VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md) 的 *Current Spore and Cluster deployment* 为准（同一套 0.2.2-beta.2 二进制曾在 2026-11-25 以新的 outpoint 重新部署，code_hash / data hash 不变）。部署前请再核对该页。当前记录为：
 
 | 角色（按文档常见排序，部署前请再对一次官方页面） | code_hash | 代码 outpoint |
 |--------------------------------------------------|-----------|----------------|
-| Spore type（testnet） | `0x685a60219309029d01310311dba953d67029170ca4848a4ff638e57002130a0d` | `0x5e8d2a517d50fd4bb4d01737a7952a1f1d35c8afc77240695bb569cd7d9d5a1f` index 0，`dep_type=code`，`hash_type=data1` |
-| Cluster type（testnet） | `0x0bbe768b519d8ea7b96d58f1182eb7e6ef96c541fbd9526975077ee09f049058` | `0xcebb174d6e300e26074aea2f5dbd7f694bb4fe3de52b6dfe205e54f90164510a` index 0，`dep_type=code`，`hash_type=data1` |
+| Spore type（testnet） | `0x685a60219309029d01310311dba953d67029170ca4848a4ff638e57002130a0d` | `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0，`dep_type=code`，`hash_type=data1` |
+| Cluster type（testnet） | `0x0bbe768b519d8ea7b96d58f1182eb7e6ef96c541fbd9526975077ee09f049058` | `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 1，`dep_type=code`，`hash_type=data1` |
 
 第一版不依赖 Cluster。部署或组交易前，用上述页面再核对一次，不要只抄本文。
 
@@ -376,7 +376,7 @@ Dapp 在用户签字创建 Intention **之前**，应先查目标 OutPoint 是�
 下面这些不是「可以随便编一个 API」的地方，案例实施时要再对一次源码或官方页。
 
 - 官方是否提供、或计划提供一个允许第三方 Process 登记的公共 daemon；若无，案例默认「开发者自跑 daemon」。
-- Nervos 文档 Deployed Info 两套 testnet 表与「Spore / Cluster」的对应关系，部署前再核对官方页面（第 6.1 节已列出当前值）。
+- Spore / Cluster 的 testnet outpoint 可能再次搬家，部署前以 spore-contract VERSIONS.md 的当前记录为准（第 6.1 节已列出 2026-11-25 那次重部署的值）。
 - 若分歧 A 选「自动退」：为 filter 注入 HostQuery 是否接受作为官方后端 / 执行器的扩展；这超出纯 Dapp 范围。
 - 本 Process 自己的 CKB 存款下限具体取多少（协议没有统一地板；示例是 600 CKB）。建议在实现前定一个明确数字，三处（filter / assemble / Verify）共用。
 - 金库 lock 的具体形态（分歧 B）以及是否允许运营方更换金库（若允许，必须写在状态 data 里并由 Verify 约束，不能让后端临时改）。
