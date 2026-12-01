@@ -1,0 +1,478 @@
+extern crate alloc;
+
+use crate::classify::{classify_live_intention, packed_to_script};
+use crate::ProcessError;
+use alloc::vec::Vec;
+use cid_intention_filter::FILTER_ACCEPTED;
+use cid_protocol::{is_type_id_script, CidArgs, PROCESS_TYPE_HASH_LEN};
+use cid_spore_blindbox_policy::{
+    classify_box_cell, fee_from_tx_molecule_len, is_supported_script_hash_type,
+    payment_matches_treasury, spore_transfer_matches, BlindboxPayload, ProcessLockArgs,
+};
+use ckb_cinnabar_verifier::{
+    this_script_indices, this_script_pattern, Result, ScriptPattern, ScriptPlace, Verification,
+};
+use ckb_std::{
+    ckb_constants::Source,
+    ckb_types::{
+        packed::Script,
+        prelude::{Entity, Unpack},
+    },
+    high_level::{
+        load_cell_capacity, load_cell_data, load_cell_lock, load_cell_type, load_input_out_point,
+        load_script, load_transaction,
+    },
+};
+
+use crate::Context;
+
+pub struct Root;
+
+impl Default for Root {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl Verification<Context> for Root {
+    fn verify(&mut self, _name: &str, _ctx: &mut Context) -> Result<Option<&str>> {
+        verify_process()?;
+        Ok(None)
+    }
+}
+
+fn verify_process() -> Result<Option<&'static str>> {
+    let args = our_process_lock_args()?;
+    if args.is_inventory() {
+        match this_script_pattern(ScriptPlace::Lock)? {
+            ScriptPattern::Burn => verify_inventory_burn(),
+            ScriptPattern::Transfer | ScriptPattern::Create => {
+                Err(ProcessError::InventoryLock.into())
+            }
+        }
+    } else {
+        match this_script_pattern(ScriptPlace::Lock)? {
+            ScriptPattern::Create => verify_create(),
+            ScriptPattern::Transfer => {
+                verify_lock_pair()?;
+                verify_state_fee_budget()?;
+                verify_digest_outputs()?;
+                Ok(None)
+            }
+            ScriptPattern::Burn => Err(ProcessError::ProcessPairInvalid.into()),
+        }
+    }
+}
+
+fn our_process_lock_args() -> core::result::Result<ProcessLockArgs, ProcessError> {
+    let script = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
+    ProcessLockArgs::decode(&script.args().raw_data())
+        .map_err(|_| ProcessError::ProcessLockArgsInvalid)
+}
+
+fn verify_create() -> Result<Option<&'static str>> {
+    let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;
+    if output_indices.len() != 1 {
+        return Err(ProcessError::ProcessPairInvalid.into());
+    }
+    let _ = our_process_lock_args()?;
+    require_type_id_type(output_indices[0], Source::Output)?;
+    Ok(None)
+}
+
+fn verify_lock_pair() -> Result<Option<&'static str>> {
+    let input_indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
+    let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;
+    if input_indices.len() != 1 || output_indices.len() != 1 {
+        return Err(ProcessError::ProcessPairInvalid.into());
+    }
+    let in_lock = load_cell_lock(input_indices[0], Source::Input)
+        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let out_lock = load_cell_lock(output_indices[0], Source::Output)
+        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+    if in_lock.as_slice() != out_lock.as_slice() {
+        return Err(ProcessError::ProcessPairInvalid.into());
+    }
+    let in_hash = require_type_id_type(input_indices[0], Source::Input)?;
+    let out_hash = require_type_id_type(output_indices[0], Source::Output)?;
+    if in_hash != out_hash {
+        return Err(ProcessError::TypeIdInvalid.into());
+    }
+    forbid_type_id_on_non_process_outputs(&in_hash)?;
+    Ok(None)
+}
+
+/// 手续费只统计状态 lock 组（非库存 salt）。库存组把 Spore 容量转给受益人，不能算进 tx fee。
+fn verify_state_fee_budget() -> Result<Option<&'static str>> {
+    let input_indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
+    let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;
+    if input_indices.len() != 1 || output_indices.len() != 1 {
+        return Err(ProcessError::ProcessPairInvalid.into());
+    }
+    let in_cap = load_cell_capacity(input_indices[0], Source::Input)
+        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let out_cap = load_cell_capacity(output_indices[0], Source::Output)
+        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let this_debit = in_cap.saturating_sub(out_cap);
+    let tx = load_transaction().map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let max_fee = fee_from_tx_molecule_len(tx.as_slice().len() as u64);
+    if this_debit > max_fee {
+        return Err(ProcessError::CapacityInsufficient.into());
+    }
+
+    let ours = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let our_code = ours.code_hash();
+    let our_ht = ours.hash_type();
+    let aggregate = sum_positive_state_debits(&our_code, our_ht)?;
+    let all_in = sum_capacity_all(Source::Input)?;
+    let all_out = sum_capacity_all(Source::Output)?;
+    let tx_fee = all_in
+        .checked_sub(all_out)
+        .ok_or(ProcessError::CapacityInsufficient)?;
+    if tx_fee < aggregate {
+        return Err(ProcessError::CapacityInsufficient.into());
+    }
+    Ok(None)
+}
+
+fn sum_positive_state_debits(
+    code_hash: &ckb_std::ckb_types::packed::Byte32,
+    hash_type: ckb_std::ckb_types::packed::Byte,
+) -> core::result::Result<u64, ProcessError> {
+    let mut groups: Vec<([u8; 32], u64, u64)> = Vec::new();
+    for i in 0.. {
+        match load_cell_lock(i, Source::Input) {
+            Ok(lock) => {
+                if &lock.code_hash() == code_hash && lock.hash_type() == hash_type {
+                    let Ok(args) = ProcessLockArgs::decode(&lock.args().raw_data()) else {
+                        continue;
+                    };
+                    if args.is_inventory() {
+                        continue;
+                    }
+                    let hash: [u8; 32] = lock.calc_script_hash().unpack();
+                    let c = load_cell_capacity(i, Source::Input)
+                        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+                    match groups.iter_mut().find(|(h, _, _)| h == &hash) {
+                        Some((_, in_sum, _)) => {
+                            *in_sum = in_sum
+                                .checked_add(c)
+                                .ok_or(ProcessError::CapacityInsufficient)?;
+                        }
+                        None => groups.push((hash, c, 0)),
+                    }
+                }
+            }
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        }
+    }
+    for i in 0.. {
+        match load_cell_lock(i, Source::Output) {
+            Ok(lock) => {
+                if &lock.code_hash() == code_hash && lock.hash_type() == hash_type {
+                    let hash: [u8; 32] = lock.calc_script_hash().unpack();
+                    if let Some((_, _, out_sum)) = groups.iter_mut().find(|(h, _, _)| h == &hash) {
+                        let c = load_cell_capacity(i, Source::Output)
+                            .map_err(|_| ProcessError::ProcessPairInvalid)?;
+                        *out_sum = out_sum
+                            .checked_add(c)
+                            .ok_or(ProcessError::CapacityInsufficient)?;
+                    }
+                }
+            }
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        }
+    }
+    let mut aggregate = 0u64;
+    for (_, in_sum, out_sum) in groups {
+        aggregate = aggregate
+            .checked_add(in_sum.saturating_sub(out_sum))
+            .ok_or(ProcessError::CapacityInsufficient)?;
+    }
+    Ok(aggregate)
+}
+
+fn sum_capacity_all(source: Source) -> core::result::Result<u64, ProcessError> {
+    let mut sum = 0u64;
+    for i in 0.. {
+        match load_cell_capacity(i, source) {
+            Ok(c) => {
+                sum = sum
+                    .checked_add(c)
+                    .ok_or(ProcessError::CapacityInsufficient)?;
+            }
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        }
+    }
+    Ok(sum)
+}
+
+fn require_type_id_type(index: usize, source: Source) -> Result<[u8; 32]> {
+    let typ = load_cell_type(index, source).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let Some(typ) = typ else {
+        return Err(ProcessError::TypeIdInvalid.into());
+    };
+    let code_hash: [u8; 32] = typ.code_hash().unpack();
+    let hash_type: u8 = typ.hash_type().into();
+    if !is_type_id_script(&code_hash, hash_type) {
+        return Err(ProcessError::TypeIdInvalid.into());
+    }
+    Ok(typ.calc_script_hash().unpack())
+}
+
+fn forbid_type_id_on_non_process_outputs(our_type_hash: &[u8; 32]) -> Result<()> {
+    let process_script = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
+    for i in 0.. {
+        match load_cell_type(i, Source::Output) {
+            Ok(Some(typ)) => {
+                let hash: [u8; 32] = typ.calc_script_hash().unpack();
+                if &hash == our_type_hash {
+                    let lock = load_cell_lock(i, Source::Output)
+                        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+                    if lock.code_hash() != process_script.code_hash() {
+                        return Err(ProcessError::TypeIdInvalid.into());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        }
+    }
+    Ok(())
+}
+
+fn our_process_type_id() -> core::result::Result<[u8; 32], ProcessError> {
+    let typ = load_cell_type(0, Source::GroupInput)
+        .or_else(|_| load_cell_type(0, Source::GroupOutput))
+        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let Some(typ) = typ else {
+        return Err(ProcessError::TypeIdInvalid);
+    };
+    Ok(typ.calc_script_hash().unpack())
+}
+
+fn load_digest_intention(
+) -> core::result::Result<(usize, CidArgs, BlindboxPayload, u64), ProcessError> {
+    let our_type_hash = our_process_type_id()?;
+    let expected_cid = our_process_lock_args()?;
+    let mut found = None;
+    for i in 0.. {
+        let lock = match load_cell_lock(i, Source::Input) {
+            Ok(lock) => lock,
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        };
+        let args = lock.args().raw_data();
+        if args.len() <= PROCESS_TYPE_HASH_LEN {
+            continue;
+        }
+        let Ok(cid) = CidArgs::decode(&args) else {
+            continue;
+        };
+        if cid.process_type_hash != our_type_hash {
+            continue;
+        }
+        let code_hash: [u8; 32] = lock.code_hash().unpack();
+        let hash_type: u8 = lock.hash_type().into();
+        if !expected_cid.matches_intention_lock(&code_hash, hash_type) {
+            return Err(ProcessError::CidLockMismatch);
+        }
+        let capacity =
+            load_cell_capacity(i, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let data =
+            load_cell_data(i, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let type_script =
+            load_cell_type(i, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let reason = classify_live_intention(&lock, capacity, type_script.as_ref(), &data);
+        if reason != FILTER_ACCEPTED {
+            return Err(ProcessError::UnsupportedAsset);
+        }
+        let payload = BlindboxPayload::decode(&cid.entry.payload.data)
+            .map_err(|_| ProcessError::BeneficiaryMissing)?;
+        if found.is_some() {
+            return Err(ProcessError::BatchCountInvalid);
+        }
+        found = Some((i, cid, payload, capacity));
+    }
+    found.ok_or(ProcessError::BatchCountInvalid)
+}
+
+fn type_pair(typ: &Option<Script>) -> Option<([u8; 32], u8)> {
+    typ.as_ref().map(|t| {
+        let h: [u8; 32] = t.code_hash().unpack();
+        let ht: u8 = t.hash_type().into();
+        (h, ht)
+    })
+}
+
+fn verify_digest_outputs() -> Result<Option<&'static str>> {
+    let expected_cid = our_process_lock_args()?;
+    let (_intent_idx, _cid, payload, intention_cap) = load_digest_intention()?;
+    let inventory =
+        ProcessLockArgs::inventory(expected_cid.cid_code_hash, expected_cid.cid_hash_type);
+    let process_script = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
+
+    let mut box_input = None;
+    for i in 0.. {
+        let op = match load_input_out_point(i, Source::Input) {
+            Ok(op) => op,
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        };
+        let tx_hash: [u8; 32] = op.tx_hash().unpack();
+        let index: u32 = op.index().unpack();
+        if tx_hash == payload.box_out_point.tx_hash && index == payload.box_out_point.index {
+            box_input = Some(i);
+            break;
+        }
+    }
+    let box_idx = box_input.ok_or(ProcessError::SporeTransferInvalid)?;
+    let box_lock =
+        load_cell_lock(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    if box_lock.code_hash() != process_script.code_hash()
+        || box_lock.hash_type() != process_script.hash_type()
+    {
+        return Err(ProcessError::InventoryLock.into());
+    }
+    let box_type =
+        load_cell_type(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let box_data =
+        load_cell_data(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let box_cap =
+        load_cell_capacity(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let typ = type_pair(&box_type);
+    let typ_ref = typ.as_ref().map(|(h, ht)| (h, *ht));
+    classify_box_cell(&packed_to_script(&box_lock), typ_ref, &box_data, &inventory)
+        .map_err(|_| ProcessError::InventoryLock)?;
+
+    let mut payment_ok = false;
+    let mut spore_ok = false;
+    for i in 0.. {
+        let lock = match load_cell_lock(i, Source::Output) {
+            Ok(lock) => lock,
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        };
+        if lock.code_hash() == process_script.code_hash() {
+            // skip Process recreate (and any inventory outputs, which v1 forbids)
+            continue;
+        }
+        let cap =
+            load_cell_capacity(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let data =
+            load_cell_data(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let typ =
+            load_cell_type(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let typ_pair = type_pair(&typ);
+        if payment_matches_treasury(
+            &packed_to_script(&lock),
+            cap,
+            typ.is_some(),
+            &data,
+            intention_cap,
+        ) {
+            if payment_ok {
+                return Err(ProcessError::PaymentMismatch.into());
+            }
+            payment_ok = true;
+            continue;
+        }
+        if spore_transfer_matches(
+            &packed_to_script(&lock),
+            cap,
+            typ_pair.as_ref().map(|(h, ht)| (h, *ht)),
+            &data,
+            &payload.beneficiary,
+            box_cap,
+            typ_ref,
+            &box_data,
+        ) {
+            if spore_ok {
+                return Err(ProcessError::SporeTransferInvalid.into());
+            }
+            spore_ok = true;
+            continue;
+        }
+    }
+    if !payment_ok {
+        return Err(ProcessError::PaymentMismatch.into());
+    }
+    if !spore_ok {
+        return Err(ProcessError::SporeTransferInvalid.into());
+    }
+    let _ = is_supported_script_hash_type;
+    Ok(None)
+}
+
+/// 库存 lock 组：只允许在同一笔已校验的状态 Transfer 里，把 payload 指定的盒子转给受益人。
+fn verify_inventory_burn() -> Result<Option<&'static str>> {
+    // 必须存在一个非库存的本 Process 状态 cell 出现在 inputs 和 outputs（TYPE_ID 连续）。
+    let ours = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let inv_args = our_process_lock_args()?;
+    let mut state_seen = false;
+    for i in 0.. {
+        let lock = match load_cell_lock(i, Source::Input) {
+            Ok(lock) => lock,
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        };
+        if lock.code_hash() != ours.code_hash() || lock.hash_type() != ours.hash_type() {
+            continue;
+        }
+        let Ok(args) = ProcessLockArgs::decode(&lock.args().raw_data()) else {
+            continue;
+        };
+        if args.is_inventory() {
+            continue;
+        }
+        if args.cid_code_hash != inv_args.cid_code_hash
+            || args.cid_hash_type != inv_args.cid_hash_type
+        {
+            continue;
+        }
+        let typ = load_cell_type(i, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let Some(typ) = typ else {
+            continue;
+        };
+        let hash: [u8; 32] = typ.calc_script_hash().unpack();
+        let typ_code: [u8; 32] = typ.code_hash().unpack();
+        let typ_ht: u8 = typ.hash_type().into();
+        if !is_type_id_script(&typ_code, typ_ht) {
+            continue;
+        }
+        // matching output
+        for j in 0.. {
+            let out_lock = match load_cell_lock(j, Source::Output) {
+                Ok(l) => l,
+                Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+                Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+            };
+            if out_lock.as_slice() != lock.as_slice() {
+                continue;
+            }
+            let out_typ =
+                load_cell_type(j, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+            let Some(out_typ) = out_typ else {
+                continue;
+            };
+            let out_hash: [u8; 32] = out_typ.calc_script_hash().unpack();
+            if out_hash == hash {
+                state_seen = true;
+                break;
+            }
+        }
+    }
+    if !state_seen {
+        return Err(ProcessError::InventoryLock.into());
+    }
+    // 状态组的 digest 规则会检查盒子和受益人；这里只要求本 lock 组没有输出（Burn）。
+    let outs = this_script_indices(Source::Output, ScriptPlace::Lock)?;
+    if !outs.is_empty() {
+        return Err(ProcessError::InventoryLock.into());
+    }
+    Ok(None)
+}

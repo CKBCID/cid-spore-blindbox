@@ -1,0 +1,21 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy (host crates only)
+        run: cargo clippy --workspace --exclude cid_spore_blindbox_process --all-targets -- -D warnings
+      - name: test (host)
+        run: cargo test --workspace --exclude cid_spore_blindbox_process

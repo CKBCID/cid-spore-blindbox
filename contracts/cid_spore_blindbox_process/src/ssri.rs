@@ -1,0 +1,301 @@
+extern crate alloc;
+
+use crate::classify::{
+    classify_live_intention, classify_packed_intention, filter_reason_to_process_error,
+    packed_to_script,
+};
+use crate::host::{self, HostCell};
+use crate::ProcessError;
+use alloc::vec;
+use alloc::vec::Vec;
+use cid_intention_filter::{
+    decode_filter_request, encode_filter_response, read_capped_from, FILTER_ACCEPTED,
+    FILTER_STDIN_MAX,
+};
+use cid_protocol::{is_type_id_script, CidArgs};
+use cid_spore_blindbox_policy::{
+    classify_box_cell, fee_from_tx_molecule_len, treasury_lock, BlindboxPayload, ProcessLockArgs,
+};
+use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
+use ckb_std::ckb_types::packed::{
+    Byte32, Bytes, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
+};
+use ckb_std::ckb_types::prelude::*;
+
+const BATCH_MIN: u32 = 1;
+const BATCH_MAX: u32 = 1;
+const SHANNONS_PER_BYTE: u64 = 100_000_000;
+
+pub fn batch_handler(
+    _src: &SsriSource,
+    _args: SsriArgs,
+) -> core::result::Result<Vec<u8>, ProcessError> {
+    let mut output = Vec::with_capacity(8);
+    output.extend_from_slice(&BATCH_MIN.to_le_bytes());
+    output.extend_from_slice(&BATCH_MAX.to_le_bytes());
+    Ok(output)
+}
+
+/// Filter 只看 Intention 自身。不调用 HostQuery，不因盒子 spent 给出 4–7。
+pub fn filter_handler(
+    _src: &SsriSource,
+    _args: SsriArgs,
+) -> core::result::Result<Vec<u8>, ProcessError> {
+    let raw = read_stdin_capped(FILTER_STDIN_MAX)?;
+    if raw.is_empty() {
+        return encode_filter_response(&[]).map_err(|_| ProcessError::ReadFailed);
+    }
+    let req = decode_filter_request(&raw).map_err(|_| ProcessError::ReadFailed)?;
+    let mut reasons = Vec::with_capacity(req.cells.len());
+    for cell in &req.cells {
+        reasons.push(classify_packed_intention(&cell.output, &cell.data));
+    }
+    encode_filter_response(&reasons).map_err(|_| ProcessError::ReadFailed)
+}
+
+pub fn assemble_handler(
+    _src: &SsriSource,
+    _args: SsriArgs,
+) -> core::result::Result<Vec<u8>, ProcessError> {
+    let draft_bytes = read_stdin_capped(16384)?;
+    let draft = Transaction::from_slice(&draft_bytes).map_err(|_| ProcessError::ReadFailed)?;
+    let raw = draft.raw();
+
+    let mut loaded = Vec::new();
+    for input in raw.inputs().into_iter() {
+        let cell = host::get_cell_by_out_point(&input.previous_output())?;
+        loaded.push((input, cell));
+    }
+    let _ = host::block_hash(0);
+
+    if loaded.len() != 2 {
+        return Err(ProcessError::IncompatibleBatch);
+    }
+
+    let mut intention_idx = None;
+    let mut process_idx = None;
+    for (idx, (_input, cell)) in loaded.iter().enumerate() {
+        let args = cell.output.lock().args().raw_data();
+        if CidArgs::decode(&args).is_ok() {
+            intention_idx = Some(idx);
+        } else if cell.output.type_().is_some() {
+            process_idx = Some(idx);
+        }
+    }
+    let intention_idx = intention_idx.ok_or(ProcessError::IncompatibleBatch)?;
+    let process_idx = process_idx.ok_or(ProcessError::ReadFailed)?;
+    if intention_idx == process_idx {
+        return Err(ProcessError::IncompatibleBatch);
+    }
+
+    let process = &loaded[process_idx].1;
+    let typ = process.cell_type().ok_or(ProcessError::TypeIdInvalid)?;
+    let typ_code: [u8; 32] = typ.code_hash().unpack();
+    let typ_ht: u8 = typ.hash_type().into();
+    if !is_type_id_script(&typ_code, typ_ht) {
+        return Err(ProcessError::TypeIdInvalid);
+    }
+    let process_type_hash: [u8; 32] = typ.calc_script_hash().unpack();
+
+    let expected_cid = ProcessLockArgs::decode(&process.output.lock().args().raw_data())
+        .map_err(|_| ProcessError::ProcessLockArgsInvalid)?;
+    if expected_cid.is_inventory() {
+        return Err(ProcessError::ProcessLockArgsInvalid);
+    }
+
+    let intention_cell = &loaded[intention_idx].1;
+    let lock = intention_cell.output.lock();
+    let code_hash: [u8; 32] = lock.code_hash().unpack();
+    let hash_type: u8 = lock.hash_type().into();
+    if !expected_cid.matches_intention_lock(&code_hash, hash_type) {
+        return Err(ProcessError::CidLockMismatch);
+    }
+    let cid =
+        CidArgs::decode(&lock.args().raw_data()).map_err(|_| ProcessError::BeneficiaryMissing)?;
+    if cid.process_type_hash != process_type_hash {
+        return Err(ProcessError::IncompatibleBatch);
+    }
+    let capacity: u64 = intention_cell.output.capacity().unpack();
+    let type_script = intention_cell.output.type_().to_opt();
+    let reason =
+        classify_live_intention(&lock, capacity, type_script.as_ref(), &intention_cell.data);
+    if reason != FILTER_ACCEPTED {
+        return Err(
+            filter_reason_to_process_error(reason).unwrap_or(ProcessError::IncompatibleBatch)
+        );
+    }
+    let payload = BlindboxPayload::decode(&cid.entry.payload.data)
+        .map_err(|_| ProcessError::BeneficiaryMissing)?;
+
+    let box_op = packed_out_point(&payload.box_out_point.tx_hash, payload.box_out_point.index);
+    let box_cell = host::get_live_box(&box_op)?;
+    let process_lock = process.output.lock();
+    let process_code: [u8; 32] = process_lock.code_hash().unpack();
+    let process_ht: u8 = process_lock.hash_type().into();
+    let box_lock = box_cell.output.lock();
+    let box_code: [u8; 32] = box_lock.code_hash().unpack();
+    let box_ht: u8 = box_lock.hash_type().into();
+    if box_code != process_code || box_ht != process_ht {
+        return Err(ProcessError::InventoryLock);
+    }
+    let inventory =
+        ProcessLockArgs::inventory(expected_cid.cid_code_hash, expected_cid.cid_hash_type);
+    let box_type = box_cell.output.type_().to_opt();
+    let typ_ref = box_type.as_ref().map(|t| {
+        let h: [u8; 32] = t.code_hash().unpack();
+        let ht: u8 = t.hash_type().into();
+        (h, ht)
+    });
+    let typ_ref = typ_ref.as_ref().map(|(h, ht)| (h, *ht));
+    classify_box_cell(
+        &packed_to_script(&box_lock),
+        typ_ref,
+        &box_cell.data,
+        &inventory,
+    )
+    .map_err(|_| ProcessError::InventoryLock)?;
+
+    let beneficiary = packed_script(&payload.beneficiary)?;
+    let treasury = packed_script(&treasury_lock())?;
+
+    let mut inputs: Vec<CellInput> = raw.inputs().into_iter().collect();
+    inputs.push(CellInput::new_builder().previous_output(box_op).build());
+    let input_count = inputs.len();
+    let empty_witnesses = || -> Vec<Bytes> { (0..input_count).map(|_| Bytes::default()).collect() };
+
+    let intention_cap: u64 = capacity;
+    let spore_out = box_cell
+        .output
+        .clone()
+        .as_builder()
+        .lock(beneficiary.clone())
+        .build();
+    let payment_out = CellOutput::new_builder()
+        .capacity(pack_u64(intention_cap))
+        .lock(treasury)
+        .build();
+
+    let first = Transaction::new_builder()
+        .raw(
+            RawTransaction::new_builder()
+                .version(raw.version())
+                .cell_deps(raw.cell_deps())
+                .header_deps(raw.header_deps())
+                .inputs(inputs.clone().pack())
+                .outputs(
+                    vec![
+                        process.output.clone(),
+                        payment_out.clone(),
+                        spore_out.clone(),
+                    ]
+                    .pack(),
+                )
+                .outputs_data(
+                    vec![
+                        process.data.clone(),
+                        Vec::<u8>::new(),
+                        box_cell.data.clone(),
+                    ]
+                    .into_iter()
+                    .map(Bytes::from)
+                    .pack(),
+                )
+                .build(),
+        )
+        .witnesses(empty_witnesses().pack())
+        .build();
+
+    let fee = fee_from_tx_molecule_len(first.as_slice().len() as u64);
+    let process_cap: u64 = process.output.capacity().unpack();
+    let occupied = occupied_capacity_shannons(&process.output, process.data.len());
+    let recreate_cap = process_cap
+        .checked_sub(fee)
+        .ok_or(ProcessError::CapacityInsufficient)?;
+    if recreate_cap < occupied {
+        return Err(ProcessError::CapacityInsufficient);
+    }
+    let recreate = process
+        .output
+        .clone()
+        .as_builder()
+        .capacity(pack_u64(recreate_cap))
+        .build();
+
+    let tx = Transaction::new_builder()
+        .raw(
+            RawTransaction::new_builder()
+                .version(raw.version())
+                .cell_deps(raw.cell_deps())
+                .header_deps(raw.header_deps())
+                .inputs(inputs.pack())
+                .outputs(vec![recreate, payment_out, spore_out].pack())
+                .outputs_data(
+                    vec![
+                        process.data.clone(),
+                        Vec::<u8>::new(),
+                        box_cell.data.clone(),
+                    ]
+                    .into_iter()
+                    .map(Bytes::from)
+                    .pack(),
+                )
+                .build(),
+        )
+        .witnesses(empty_witnesses().pack())
+        .build();
+    Ok(tx.as_slice().to_vec())
+}
+
+trait HostCellExt {
+    fn cell_type(&self) -> Option<Script>;
+}
+
+impl HostCellExt for HostCell {
+    fn cell_type(&self) -> Option<Script> {
+        self.output.type_().to_opt()
+    }
+}
+
+fn pack_u32(v: u32) -> ckb_std::ckb_types::packed::Uint32 {
+    v.pack()
+}
+
+fn pack_u64(v: u64) -> ckb_std::ckb_types::packed::Uint64 {
+    v.pack()
+}
+
+fn packed_out_point(tx_hash: &[u8; 32], index: u32) -> OutPoint {
+    OutPoint::new_builder()
+        .tx_hash(Byte32::from_slice(tx_hash).expect("tx hash"))
+        .index(pack_u32(index))
+        .build()
+}
+
+fn packed_script(script: &cid_protocol::Script) -> Result<Script, ProcessError> {
+    if !cid_spore_blindbox_policy::is_supported_script_hash_type(script.hash_type) {
+        return Err(ProcessError::BeneficiaryMissing);
+    }
+    Ok(Script::new_builder()
+        .code_hash(
+            Byte32::from_slice(&script.code_hash).map_err(|_| ProcessError::BeneficiaryMissing)?,
+        )
+        .hash_type(script.hash_type)
+        .args(Bytes::from(script.args.clone()))
+        .build())
+}
+
+fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> u64 {
+    let lock = output.lock();
+    let mut bytes = 8 + 32 + 1 + lock.args().raw_data().len() + data_len;
+    if let Some(type_script) = output.type_().to_opt() {
+        bytes += 32 + 1 + type_script.args().raw_data().len();
+    }
+    bytes as u64 * SHANNONS_PER_BYTE
+}
+
+fn read_stdin_capped(max: usize) -> Result<Vec<u8>, ProcessError> {
+    read_capped_from(max, |dst| {
+        ckb_std::syscalls::read(0, dst).map_err(|_| cid_intention_filter::CappedReadError::Read)
+    })
+    .map_err(|_| ProcessError::ReadFailed)
+}

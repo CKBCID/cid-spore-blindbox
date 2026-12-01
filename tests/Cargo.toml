@@ -1,0 +1,12 @@
+[package]
+name = "cid-spore-blindbox-tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+cid-spore-blindbox-policy = { path = "../crates/cid-spore-blindbox-policy" }
+cid-protocol.workspace = true
+cid-intention-filter.workspace = true
+cid-process-executor.workspace = true
+ckb-types.workspace = true

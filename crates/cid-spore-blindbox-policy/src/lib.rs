@@ -1,0 +1,485 @@
+//! Spore 盲盒 Process 的政策（Process 自有，不进入 CID lock）。
+//!
+//! 第一版：指定 OutPoint 的预铸造库存转移；纯 CKB Intention；
+//! 货款打到写死的金库 lock；filter 不查询盒子是否 live，也不把
+//! 「盒子已 spent」判成 reason 4–7。
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use cid_intention_filter::{
+    FILTER_ACCEPTED, FILTER_DEPOSIT_BELOW_MINIMUM, FILTER_MALFORMED_DIGEST,
+    FILTER_UNSUPPORTED_ASSET,
+};
+use cid_protocol::{CidArgs, CodecError, Script, XUDT_AMOUNT_LEN};
+
+/// 本 Process 的 CKB Intention 最低容量：600 CKB。协议本身没有统一地板。
+// Process-owned floor, not a CID protocol constant. A typical v1 payload
+// (process_type_hash + CidEntry with user_lock and BlindboxPayload) already
+// occupies ~269 CKB for tiny scripts; each extra lock-args byte adds 1 CKB.
+// 600 CKB leaves headroom for ordinary secp/blake160 user and beneficiary locks
+// while still enforcing capacity > occupied below.
+pub const MIN_DEPOSIT_CAPACITY: u64 = 600_0000_0000;
+
+/// 与 testnet `min_fee_rate` 对齐的费率（shannons / kB）。
+pub const FEE_RATE: u64 = 1000;
+
+/// 库存 lock 的 instance salt。状态 cell 必须使用不同的 salt，避免并组。
+pub const INVENTORY_SALT: &[u8] = b"inv";
+
+/// Testnet Spore type 脚本 data hash（`hash_type = data1`）。
+/// 部署前请再对一次 <https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol>。
+pub const SPORE_TYPE_CODE_HASH_TESTNET: [u8; 32] = [
+    0x68, 0x5a, 0x60, 0x21, 0x93, 0x09, 0x02, 0x9d, 0x01, 0x31, 0x03, 0x11, 0xdb, 0xa9, 0x53, 0xd6,
+    0x70, 0x29, 0x17, 0x0c, 0xa4, 0x84, 0x8a, 0x4f, 0xf6, 0x38, 0xe5, 0x70, 0x02, 0x13, 0x0a, 0x0d,
+];
+
+/// Mainnet Spore type 脚本 data hash（`hash_type = data1`）。
+pub const SPORE_TYPE_CODE_HASH_MAINNET: [u8; 32] = [
+    0x4a, 0x4d, 0xce, 0x1d, 0xf3, 0xdf, 0xff, 0xf7, 0xf8, 0xb2, 0xcd, 0x7d, 0xff, 0x73, 0x03, 0xdf,
+    0x3b, 0x61, 0x50, 0xc9, 0x78, 0x8c, 0xb7, 0x5d, 0xcf, 0x67, 0x47, 0x24, 0x71, 0x32, 0xb9, 0xf5,
+];
+
+/// 写死的演示金库 lock。真实使用前必须改成运营方自己的 Script 并重新编译。
+pub fn treasury_lock() -> Script {
+    Script {
+        code_hash: [0x71; 32],
+        hash_type: 1,
+        args: alloc::vec![b't', b'r', b'e', b'a', b's', b'u', b'r', b'y'],
+    }
+}
+
+/// CKB `FeeRate(FEE_RATE).fee(serialized_size_in_block)`，
+/// 其中 `serialized_size_in_block = molecule_len + 4`。
+#[inline]
+pub fn fee_from_tx_molecule_len(molecule_len: u64) -> u64 {
+    let weight = molecule_len.saturating_add(4);
+    weight.saturating_mul(FEE_RATE) / 1000
+}
+
+#[inline]
+pub fn is_supported_script_hash_type(hash_type: u8) -> bool {
+    matches!(hash_type, 0 | 1 | 2 | 4)
+}
+
+/// 官方 Spore type（testnet 或 mainnet data1）。
+#[inline]
+pub fn is_spore_type(code_hash: &[u8], hash_type: u8) -> bool {
+    hash_type == cid_protocol::SCRIPT_HASH_TYPE_DATA1
+        && (code_hash == SPORE_TYPE_CODE_HASH_TESTNET.as_slice()
+            || code_hash == SPORE_TYPE_CODE_HASH_MAINNET.as_slice())
+}
+
+pub const PROCESS_LOCK_CID_CODE_HASH_LEN: usize = 32;
+pub const PROCESS_LOCK_ARGS_MIN_LEN: usize = PROCESS_LOCK_CID_CODE_HASH_LEN + 1;
+
+/// 与官方后端登记约定一致的 Process lock args：
+/// `cid_code_hash[32] || cid_hash_type[1] || instance_salt[0..]`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessLockArgs {
+    pub cid_code_hash: [u8; 32],
+    pub cid_hash_type: u8,
+    pub instance_salt: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessLockArgsError {
+    TooShort,
+    UnsupportedHashType,
+    LooksLikeCidIntention,
+}
+
+impl ProcessLockArgs {
+    pub fn new(cid_code_hash: [u8; 32], cid_hash_type: u8, instance_salt: Vec<u8>) -> Self {
+        Self {
+            cid_code_hash,
+            cid_hash_type,
+            instance_salt,
+        }
+    }
+
+    pub fn inventory(cid_code_hash: [u8; 32], cid_hash_type: u8) -> Self {
+        Self::new(cid_code_hash, cid_hash_type, INVENTORY_SALT.to_vec())
+    }
+
+    pub fn is_inventory(&self) -> bool {
+        self.instance_salt.as_slice() == INVENTORY_SALT
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProcessLockArgsError> {
+        if !is_supported_script_hash_type(self.cid_hash_type) {
+            return Err(ProcessLockArgsError::UnsupportedHashType);
+        }
+        let mut out = Vec::with_capacity(PROCESS_LOCK_ARGS_MIN_LEN + self.instance_salt.len());
+        out.extend_from_slice(&self.cid_code_hash);
+        out.push(self.cid_hash_type);
+        out.extend_from_slice(&self.instance_salt);
+        if CidArgs::decode(&out).is_ok() {
+            return Err(ProcessLockArgsError::LooksLikeCidIntention);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProcessLockArgsError> {
+        if bytes.len() < PROCESS_LOCK_ARGS_MIN_LEN {
+            return Err(ProcessLockArgsError::TooShort);
+        }
+        if CidArgs::decode(bytes).is_ok() {
+            return Err(ProcessLockArgsError::LooksLikeCidIntention);
+        }
+        let mut cid_code_hash = [0u8; 32];
+        cid_code_hash.copy_from_slice(&bytes[..PROCESS_LOCK_CID_CODE_HASH_LEN]);
+        let cid_hash_type = bytes[PROCESS_LOCK_CID_CODE_HASH_LEN];
+        if !is_supported_script_hash_type(cid_hash_type) {
+            return Err(ProcessLockArgsError::UnsupportedHashType);
+        }
+        Ok(Self {
+            cid_code_hash,
+            cid_hash_type,
+            instance_salt: bytes[PROCESS_LOCK_ARGS_MIN_LEN..].to_vec(),
+        })
+    }
+
+    #[inline]
+    pub fn matches_intention_lock(&self, lock_code_hash: &[u8; 32], lock_hash_type: u8) -> bool {
+        lock_code_hash == &self.cid_code_hash && lock_hash_type == self.cid_hash_type
+    }
+}
+
+/// Intention payload：受益人 Script + 目标盲盒 OutPoint。
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct BoxOutPoint {
+    pub tx_hash: [u8; 32],
+    pub index: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct BlindboxPayload {
+    pub beneficiary: Script,
+    pub box_out_point: BoxOutPoint,
+}
+
+impl BlindboxPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        serde_molecule::to_vec(self, false).map_err(|_| CodecError::Encode)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        serde_molecule::from_slice(bytes, false).map_err(|_| CodecError::Decode)
+    }
+}
+
+/// 库存盒子是否满足转移前提（不检查是否 live，那是 assemble 的 HostQuery）。
+pub fn classify_box_cell(
+    lock: &Script,
+    type_script: Option<(&[u8; 32], u8)>,
+    data: &[u8],
+    expected_inventory: &ProcessLockArgs,
+) -> Result<(), BoxCellError> {
+    let got = ProcessLockArgs::decode(&lock.args).map_err(|_| BoxCellError::LockArgs)?;
+    // CID identity lives in args. The cell's lock.hash_type is the Process
+    // code hash_type (normally `type` / 1) and is checked by assemble/verify
+    // against the Process binary.
+    if !got.is_inventory()
+        || got.cid_code_hash != expected_inventory.cid_code_hash
+        || got.cid_hash_type != expected_inventory.cid_hash_type
+    {
+        return Err(BoxCellError::NotInventory);
+    }
+    let Some((code_hash, hash_type)) = type_script else {
+        return Err(BoxCellError::NotSpore);
+    };
+    if !is_spore_type(code_hash, hash_type) {
+        return Err(BoxCellError::NotSpore);
+    }
+    if data.is_empty() {
+        return Err(BoxCellError::EmptyData);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxCellError {
+    LockArgs,
+    NotInventory,
+    NotSpore,
+    EmptyData,
+}
+
+/// 只根据 Intention 自身做业务分类。不查询目标 OutPoint 是否 live。
+pub fn classify_intention(
+    lock: &Script,
+    capacity: u64,
+    type_script: Option<(&[u8; 32], u8)>,
+    data: &[u8],
+) -> i8 {
+    let Ok(cid) = CidArgs::decode(&lock.args) else {
+        return FILTER_MALFORMED_DIGEST;
+    };
+    let Ok(payload) = BlindboxPayload::decode(&cid.entry.payload.data) else {
+        return FILTER_MALFORMED_DIGEST;
+    };
+    if !is_supported_script_hash_type(payload.beneficiary.hash_type) {
+        return FILTER_MALFORMED_DIGEST;
+    }
+
+    match type_script {
+        None => {
+            if !data.is_empty() {
+                return FILTER_UNSUPPORTED_ASSET;
+            }
+            if capacity < MIN_DEPOSIT_CAPACITY {
+                return FILTER_DEPOSIT_BELOW_MINIMUM;
+            }
+            let occupied = (8 + 32 + 1 + lock.args.len() as u64) * 100_000_000;
+            if capacity <= occupied {
+                return FILTER_UNSUPPORTED_ASSET;
+            }
+        }
+        Some(_) => {
+            // 第一版只收纯 CKB。xUDT / Spore 都算不支持的 Intention 资产。
+            let _ = XUDT_AMOUNT_LEN;
+            return FILTER_UNSUPPORTED_ASSET;
+        }
+    }
+
+    FILTER_ACCEPTED
+}
+
+/// 货款必须原样到达写死金库（无 type、空 data、容量等于 Intention）。
+pub fn payment_matches_treasury(
+    lock: &Script,
+    capacity: u64,
+    type_is_some: bool,
+    data: &[u8],
+    expected: u64,
+) -> bool {
+    *lock == treasury_lock() && !type_is_some && data.is_empty() && capacity == expected
+}
+
+/// Spore 转移：除 lock 改为受益人外，type / data / capacity 必须不变。
+#[allow(clippy::too_many_arguments)]
+pub fn spore_transfer_matches(
+    out_lock: &Script,
+    out_capacity: u64,
+    out_type: Option<(&[u8; 32], u8)>,
+    out_data: &[u8],
+    beneficiary: &Script,
+    in_capacity: u64,
+    in_type: Option<(&[u8; 32], u8)>,
+    in_data: &[u8],
+) -> bool {
+    out_lock == beneficiary
+        && out_capacity == in_capacity
+        && out_type == in_type
+        && out_data == in_data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cid_protocol::{Payload, SCRIPT_HASH_TYPE_TYPE, XUDT_CODE_HASH};
+
+    fn beneficiary() -> Script {
+        Script {
+            code_hash: [0xBE; 32],
+            hash_type: 1,
+            args: alloc::vec![1],
+        }
+    }
+
+    fn payload() -> BlindboxPayload {
+        BlindboxPayload {
+            beneficiary: beneficiary(),
+            box_out_point: BoxOutPoint {
+                tx_hash: [0x44; 32],
+                index: 2,
+            },
+        }
+    }
+
+    fn lock_for(pth: [u8; 32], payload: BlindboxPayload) -> Script {
+        let data = payload.encode().unwrap();
+        let args = CidArgs::new(pth, Script::default(), Payload { data })
+            .encode()
+            .unwrap();
+        Script {
+            code_hash: [0xC1; 32],
+            hash_type: SCRIPT_HASH_TYPE_TYPE,
+            args,
+        }
+    }
+
+    #[test]
+    fn payload_roundtrip() {
+        let p = payload();
+        assert_eq!(BlindboxPayload::decode(&p.encode().unwrap()).unwrap(), p);
+    }
+
+    #[test]
+    fn accepts_ckb_at_minimum() {
+        let lock = lock_for([0xA1; 32], payload());
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+            FILTER_ACCEPTED
+        );
+    }
+
+    #[test]
+    fn filter_accepts_even_if_box_outpoint_looks_spent() {
+        // filter 不看 live。任意 OutPoint 只要能解码就可能被接受。
+        let mut p = payload();
+        p.box_out_point.tx_hash = [0xFF; 32];
+        let lock = lock_for([0xA1; 32], p);
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+            FILTER_ACCEPTED
+        );
+    }
+
+    #[test]
+    fn rejects_below_min_deposit() {
+        let lock = lock_for([0xA1; 32], payload());
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY - 1, None, &[]),
+            FILTER_DEPOSIT_BELOW_MINIMUM
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_payload() {
+        let args = CidArgs::new(
+            [0xA1; 32],
+            Script::default(),
+            Payload {
+                data: alloc::vec![0x01, 0x02],
+            },
+        )
+        .encode()
+        .unwrap();
+        let lock = Script {
+            code_hash: [0xC1; 32],
+            hash_type: SCRIPT_HASH_TYPE_TYPE,
+            args,
+        };
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+            FILTER_MALFORMED_DIGEST
+        );
+    }
+
+    #[test]
+    fn rejects_xudt_and_typed_assets() {
+        let lock = lock_for([0xA1; 32], payload());
+        let data = 1u128.to_le_bytes();
+        assert_eq!(
+            classify_intention(
+                &lock,
+                MIN_DEPOSIT_CAPACITY,
+                Some((&XUDT_CODE_HASH, 2)),
+                &data
+            ),
+            FILTER_UNSUPPORTED_ASSET
+        );
+        assert_eq!(
+            classify_intention(
+                &lock,
+                MIN_DEPOSIT_CAPACITY,
+                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+                &[1, 2, 3]
+            ),
+            FILTER_UNSUPPORTED_ASSET
+        );
+    }
+
+    #[test]
+    fn rejects_ckb_with_data() {
+        let lock = lock_for([0xA1; 32], payload());
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[1]),
+            FILTER_UNSUPPORTED_ASSET
+        );
+    }
+
+    #[test]
+    fn process_lock_args_inventory_and_roundtrip() {
+        let state = ProcessLockArgs::new([0xC1; 32], 1, alloc::vec![0x01]);
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        assert!(!state.is_inventory());
+        assert!(inv.is_inventory());
+        assert_ne!(state.encode().unwrap(), inv.encode().unwrap());
+        assert_eq!(
+            ProcessLockArgs::decode(&inv.encode().unwrap()).unwrap(),
+            inv
+        );
+    }
+
+    #[test]
+    fn classify_box_requires_inventory_and_spore() {
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        let lock = Script {
+            code_hash: [0xAA; 32],
+            hash_type: 1,
+            args: inv.encode().unwrap(),
+        };
+        assert_eq!(
+            classify_box_cell(&lock, Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)), &[1], &inv),
+            Ok(())
+        );
+        assert_eq!(
+            classify_box_cell(&lock, None, &[1], &inv),
+            Err(BoxCellError::NotSpore)
+        );
+        let state_lock = Script {
+            code_hash: [0xAA; 32],
+            hash_type: 1,
+            args: ProcessLockArgs::new([0xC1; 32], 1, alloc::vec![0x01])
+                .encode()
+                .unwrap(),
+        };
+        assert_eq!(
+            classify_box_cell(
+                &state_lock,
+                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+                &[1],
+                &inv
+            ),
+            Err(BoxCellError::NotInventory)
+        );
+    }
+
+    #[test]
+    fn treasury_and_spore_match_helpers() {
+        let tre = treasury_lock();
+        assert!(payment_matches_treasury(&tre, 100, false, &[], 100));
+        assert!(!payment_matches_treasury(&tre, 99, false, &[], 100));
+        let b = beneficiary();
+        assert!(spore_transfer_matches(
+            &b,
+            7,
+            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+            &[9],
+            &b,
+            7,
+            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+            &[9],
+        ));
+        assert!(!spore_transfer_matches(
+            &b,
+            7,
+            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+            &[9],
+            &b,
+            7,
+            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+            &[8],
+        ));
+    }
+
+    #[test]
+    fn fee_formula() {
+        assert_eq!(fee_from_tx_molecule_len(1000), (1000 + 4) * FEE_RATE / 1000);
+    }
+}
