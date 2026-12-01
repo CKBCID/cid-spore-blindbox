@@ -1,0 +1,8 @@
+/target
+/build
+**/*.rs.bk
+.DS_Store
+.env
+.env.*
+*.swp
+*.swo
