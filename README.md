@@ -98,7 +98,9 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 - 每个输入一个空 witness
 - cell_deps 从 draft 拷贝；本案例**不会**自动插入 Spore 的 code cell dep
 
-失败且盒子不在（exit `42` `BoxNotLive`，或 HostQuery 失败时的 `36`）时：**不会退款**。后端应把这笔 Intention 隔离。用户等到 `TIMEOUT_BLOCKS = 10800` 后，自己授权 `TimeoutBurn`，按原样取回 CKB。
+失败且盒子不在（exit `42` `BoxNotLive`；只有连 draft 输入都查不到时才会落到 `36` HostQueryFailed）时：**不会退款**。后端应把这笔 Intention 隔离。用户等到 `TIMEOUT_BLOCKS = 10800` 后，自己授权 `TimeoutBurn`，按原样取回 CKB。
+
+若受益人 lock 的 args 比库存 lock 更长，Spore 输出的 occupied 可能超过原盒子容量。assemble 会因此失败（`CapacityInsufficient` / 37），同样不自动退款。运营方预铸库存时应给盒子留出足够容量，或限制受益人脚本长度。
 
 ### 链上 `verify`
 
@@ -141,8 +143,9 @@ Spore 的 code_hash 请在真正部署前再核对 [官方 Deployed Info](https:
 
 因此：
 
-- 盒子还在，但 payload 解不开、存款不足、资产形态不对：可能在 filter 阶段就被自动退款（reason 5 或 6 等）。
-- 盒子已经被消耗：filter 仍接受，assemble 失败，Intention 继续锁在 CID lock 下，直到用户超时自取。Dapp 必须把这种状态显示成「已隔离，等超时」，而不是「已自动退款」。
+- 盒子还在，但 payload 解不开、存款不足：filter 给出 reason 5 或 6，官方 daemon 会尝试走 DigestIncompatible 自动退款。链上 CID lock 只会退它认的资产（纯 CKB 或标准 xUDT）。第一版本来就只接受纯 CKB，所以这条路径退的是 CKB。
+- 资产形态不对（例如误把 xUDT 或带 data 的 cell 锁进来）：filter 给出 reason 4。daemon 可能尝试退款，但 CID lock 不会花费它不认的资产，TimeoutBurn 同样花不掉。这类 Intention 等于锁死，Dapp 不应把它写成「会自动退回」。
+- 盒子已经被消耗：filter 仍接受（reason 0），assemble 失败，daemon 应隔离而**不会**走 4–7 自动退款。Intention 继续锁在 CID lock 下，直到用户超时自取。Dapp 必须把这种状态显示成「已隔离，等超时」，而不是「已自动退款」。
 
 ### 观察路径（必做）
 
@@ -153,7 +156,7 @@ Spore 的 code_hash 请在真正部署前再核对 [官方 Deployed Info](https:
 3. 这笔 CKB **不会**自动退回；
 4. 用户等到超时后，用 TimeoutBurn 取回。
 
-集成测试 `guest_assemble_fails_when_box_is_not_live_and_is_not_a_filter_refund` 覆盖了前三点（链下 SSRI，不广播）。
+集成测试 `guest_assemble_fails_when_box_is_not_live_and_is_not_a_filter_refund` 在链下 SSRI 里覆盖了第 1、2 点：filter 仍返回 0，assemble 以 `BoxNotLive`（42）失败。它不模拟官方 daemon 的隔离流程，也不广播 TimeoutBurn；那两步由 CID 协议和自建 daemon 的既有行为保证，需要在你自己跑 daemon 时观察。
 
 ## 构建与测试
 
@@ -170,7 +173,8 @@ make test             # 先 build，再跑含 ignored 的客户机测试
 默认 `cargo test` 不会链接 RISC-V 合约。Guest 测试也可手动指定：
 
 ```bash
-export CID_SPORE_BLINDBOX_PATH=build/release/cid_spore_blindbox_process
+# 在仓库根目录执行；路径必须是绝对路径，或相对 *tests 包* 的位置。
+export CID_SPORE_BLINDBOX_PATH="$PWD/build/release/cid_spore_blindbox_process"
 cargo test -- --include-ignored
 ```
 

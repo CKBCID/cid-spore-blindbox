@@ -451,10 +451,100 @@ mod guest {
         let err = exec.assemble(&draft, host).expect_err("box missing");
         match err {
             ExecutorError::Incompatible(code) => {
-                assert!(
-                    code == 42 || code == 36,
-                    "expected BoxNotLive(42) or HostQueryFailed(36), got {code}"
-                );
+                assert_eq!(code, 42, "expected BoxNotLive(42), got {code}");
+            }
+            other => panic!("expected Incompatible, got {other:?}"),
+        }
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_assemble_rejects_beneficiary_occupying_more_than_box_capacity() {
+        let exec = ProcessExecutor::new(require_bin());
+        let type_id = type_id_script(b"blindbox-state");
+        let pth: [u8; 32] = type_id.calc_script_hash().unpack();
+        let box_hash = [0x44u8; 32];
+        let payload = BlindboxPayload {
+            beneficiary: CidScript {
+                code_hash: [0xBE; 32],
+                hash_type: 1,
+                args: vec![0xAB; 80],
+            },
+            box_out_point: BoxOutPoint {
+                tx_hash: box_hash,
+                index: 0,
+            },
+        };
+        let process_op = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0x01; 32]).unwrap())
+            .index(0u32.pack())
+            .build();
+        let intent_op = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&[0x02; 32]).unwrap())
+            .index(0u32.pack())
+            .build();
+        let box_op = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&box_hash).unwrap())
+            .index(0u32.pack())
+            .build();
+        let process_cell = process_draft_cell(
+            process_op,
+            process_lock(&[0x01]),
+            type_id,
+            300_0000_0000,
+            vec![],
+        );
+        let intention_cell = intention_draft_cell(
+            intent_op,
+            cid_intention_lock(pth, payload),
+            MIN_DEPOSIT_CAPACITY,
+            None,
+            vec![],
+        );
+        // Inventory occupied is ~152 CKB for this lock/type/data; keep capacity tight.
+        let box_output = CellOutput::new_builder()
+            .capacity(160_0000_0000u64.pack())
+            .lock(inventory_lock())
+            .type_(Some(spore_type()).pack())
+            .build();
+        let host = MockHost::new();
+        host.insert_block_hash(0, [0xAB; 32]);
+        host.insert_cell(
+            process_cell.out_point.clone(),
+            process_cell.output.clone(),
+            process_cell.data.clone(),
+        );
+        host.insert_cell(
+            intention_cell.out_point.clone(),
+            intention_cell.output.clone(),
+            intention_cell.data.clone(),
+        );
+        host.insert_cell(box_op, box_output, b"spore-demo".to_vec());
+        let draft = {
+            let inputs = [
+                CellInput::new_builder()
+                    .previous_output(intention_cell.out_point)
+                    .build(),
+                CellInput::new_builder()
+                    .previous_output(process_cell.out_point)
+                    .build(),
+            ];
+            Transaction::new_builder()
+                .raw(
+                    RawTransaction::new_builder()
+                        .inputs(inputs.into_iter().collect::<Vec<_>>().pack())
+                        .build(),
+                )
+                .build()
+                .as_slice()
+                .to_vec()
+        };
+        let err = exec
+            .assemble(&draft, host)
+            .expect_err("beneficiary occupied exceeds box capacity");
+        match err {
+            ExecutorError::Incompatible(code) => {
+                assert_eq!(code, 37, "expected CapacityInsufficient(37), got {code}");
             }
             other => panic!("expected Incompatible, got {other:?}"),
         }

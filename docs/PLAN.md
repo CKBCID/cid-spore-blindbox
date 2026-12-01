@@ -148,7 +148,7 @@ CID 本身只做一件事：把用户的承诺（一笔纯 CKB，或标准 16 �
 - 盲盒 **不能** 锁在 CID lock 下。CID 不认 Spore 这类资产；就算生造进去，花费时也会是 29。
 - 后端是 keyless 的，提交的交易不能再要一枚运营方私钥去解盲盒。因此盲盒的 lock 必须能在这笔 digest 里、在没有 secp 签名的情况下被花费。
 - 盲盒应是已经铸造好的 Spore：`type.hash_type = data1`，`type.code_hash = SPORE_TYPE_DATA_HASH`，`type.args = SPORE_ID`，data 为 content-type / content / 可选 cluster_id。转移时，按 Spore 文档：输入里要有这个 Spore，输出里还要有同一个 Spore ID，**type 与 data 保持不变，只改 lock**。同一笔交易里，同一个 Spore 不要同时做 transfer 和 melt。
-- 交易的 cell_deps 必须带上 Spore type 脚本的代码依赖。这由 Process.assemble 放进返回的完整交易（也可以同时在 daemon 的静态 `[[cell_deps]]` 里配置，但不要假设官方 testnet 示例配置已经带了 Spore 依赖——`examples/cid.testnet.toml` 里目前只有官方 xUDT）。
+- 交易的 cell_deps 必须带上 Spore type 脚本的代码依赖。第一版 assemble **只拷贝 draft 里已有的 cell_deps，不会自动插入 Spore 代码 cell**。必须在自建 daemon 的静态 `[[cell_deps]]` 里配置，或保证 draft 已经带上该依赖。不要假设官方 testnet 示例配置已经带了 Spore——`examples/cid.testnet.toml` 里目前只有官方 xUDT。
 
 Testnet 上的脚本身份以 Nervos 文档 [Spore Protocol Scripts](https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol) 的 Deployed Info 为准。该页给出了两套 testnet 部署（先 Spore、后 Cluster 是常见排版，但页面表格本身标题较弱）。当前文档中的 testnet 值为：
 
@@ -221,7 +221,7 @@ SSRI 方法名、filter 线格式、reason 编号是 Process 协议的一部分�
 
 ### 8.3 `Process.assemble`
 
-后端草稿里通常只有：本批 Intention 的 outpoint + 当前 Process 状态 outpoint，以及本 tick 的代码依赖。本 Process 要在返回的完整交易里自己补上盲盒输入、Spore 代码依赖、付款输出、Spore 转移输出、状态重建和按输入条数对齐的空 witness。
+后端草稿里通常只有：本批 Intention 的 outpoint + 当前 Process 状态 outpoint，以及本 tick 的代码依赖。本 Process 要在返回的完整交易里自己补上盲盒输入、付款输出、Spore 转移输出、状态重建和按输入条数对齐的空 witness。Spore 代码依赖不由 assemble 自动插入，需要出现在 draft / daemon 静态 `[[cell_deps]]` 里并被一并拷贝。
 
 assemble 里 **可以** 使用 HostQuery（`find_cell_by_out_point` 等，见 SSRI 文档；后端 live 路径会注入 `RpcHostQuery`，单次 10 秒超时）。建议检查：
 
@@ -234,7 +234,7 @@ assemble 里 **可以** 使用 HostQuery（`find_cell_by_out_point` 等，见 SS
    - outputs：重建后的 Process 状态（同一 TYPE_ID、同一 lock，含同一 lock args）、受益人的 Spore（同一 type、同一 data、同一容量、lock 换成 payload 里的受益人）、付款到达约定金库 lock 的 CKB 输出；
    - 矿工费从 Process 状态容量扣除，不要去削 Spore 的容量（转移应保持 Spore 除 lock 以外的字段不变）；若手续费会把状态打到 occupied 以下，assemble 失败；
    - witnesses 与 inputs 等长，库存与 CID、状态这些无签名输入用空 witness。
-6. 把 Spore 代码 cell 放进 cell_deps。不要依赖后端事后改交易。
+6. 把 Spore 代码 cell 放进 daemon 静态 `[[cell_deps]]`（或 draft）。assemble 只拷贝 draft 已有的 deps，不会自己补。不要依赖后端事后改交易。
 
 HostQuery 的目录里有找活细胞、找头、indexer `get_cells`，**没有**「查询某 OutPoint 是被哪笔交易花费、输出给了谁」的接口。因此 assemble 能判断盒子在不在，不能在 SSRI 里可靠区分「已经交给该受益人」还是「被别人拿走」。见第 10 节。
 
@@ -325,7 +325,7 @@ Dapp 在用户签字创建 Intention **之前**，应先查目标 OutPoint 是�
 
 1. 在 testnet 部署本 Process 代码与状态（新 Type ID），按官方 CID v0.1.4 身份绑定 lock args。
 2. 铸造 1–2 个内容很小的 Spore（注意 occupied 容量），锁进库存 lock。
-3. 本地启动官方 daemon，loopback 登记本 Process。静态依赖建议加上 Spore 代码 cell；即使漏配，assemble 也必须把该 dep 放进返回交易。
+3. 本地启动官方 daemon，loopback 登记本 Process。静态 `[[cell_deps]]` **必须**加上 Spore 代码 cell。assemble 不会在漏配时补上这个 dep。
 4. 用自备工具创建一笔纯 CKB Intention：payload 为受益人 + 仍活着的盒子 OutPoint，User Lock 为付款人。
 5. 等后端提交 digest。预期：同一笔交易里盒子转到受益人，付款到金库，状态重建。用浏览器或节点核对三个输出，而不是只看后端日志。
 6. 再对**同一个已经花掉的 OutPoint** 创建第二笔 Intention。预期：filter 若只看 payload 形态仍可能接受；assemble 失败；Intention 继续活着；**不应**出现自动退款。Dapp 要能把「已隔离、需等待超时或停止再付」显示出来。

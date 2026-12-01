@@ -170,6 +170,11 @@ pub fn assemble_handler(
         .as_builder()
         .lock(beneficiary.clone())
         .build();
+    let box_cap: u64 = box_cell.output.capacity().unpack();
+    let spore_occupied = occupied_capacity_shannons(&spore_out, box_cell.data.len());
+    if box_cap < spore_occupied {
+        return Err(ProcessError::CapacityInsufficient);
+    }
     let payment_out = CellOutput::new_builder()
         .capacity(pack_u64(intention_cap))
         .lock(treasury)

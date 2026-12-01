@@ -98,6 +98,13 @@ fn verify_lock_pair() -> Result<Option<&'static str>> {
     if in_hash != out_hash {
         return Err(ProcessError::TypeIdInvalid.into());
     }
+    let in_data = load_cell_data(input_indices[0], Source::Input)
+        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let out_data = load_cell_data(output_indices[0], Source::Output)
+        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+    if in_data != out_data {
+        return Err(ProcessError::ProcessPairInvalid.into());
+    }
     forbid_type_id_on_non_process_outputs(&in_hash)?;
     Ok(None)
 }
@@ -301,12 +308,86 @@ fn load_digest_intention(
     found.ok_or(ProcessError::BatchCountInvalid)
 }
 
-fn type_pair(typ: &Option<Script>) -> Option<([u8; 32], u8)> {
+struct TypeKey {
+    code: [u8; 32],
+    hash_type: u8,
+    args: Vec<u8>,
+}
+
+fn type_key(typ: &Option<Script>) -> Option<TypeKey> {
     typ.as_ref().map(|t| {
-        let h: [u8; 32] = t.code_hash().unpack();
-        let ht: u8 = t.hash_type().into();
-        (h, ht)
+        let code: [u8; 32] = t.code_hash().unpack();
+        let hash_type: u8 = t.hash_type().into();
+        TypeKey {
+            code,
+            hash_type,
+            args: t.args().raw_data().to_vec(),
+        }
     })
+}
+
+fn type_ref(key: &TypeKey) -> cid_spore_blindbox_policy::TypeRef<'_> {
+    (&key.code, key.hash_type, key.args.as_slice())
+}
+
+fn type_code_ref(key: &TypeKey) -> (&[u8; 32], u8) {
+    (&key.code, key.hash_type)
+}
+
+/// Non-inventory Process states that share this binary and CID identity.
+fn count_peer_states() -> Result<usize> {
+    let ours = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let expected = our_process_lock_args()?;
+    let mut n = 0usize;
+    for i in 0.. {
+        let lock = match load_cell_lock(i, Source::Input) {
+            Ok(lock) => lock,
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        };
+        if lock.code_hash() != ours.code_hash() || lock.hash_type() != ours.hash_type() {
+            continue;
+        }
+        let Ok(args) = ProcessLockArgs::decode(&lock.args().raw_data()) else {
+            continue;
+        };
+        if args.is_inventory() {
+            continue;
+        }
+        if args.cid_code_hash != expected.cid_code_hash
+            || args.cid_hash_type != expected.cid_hash_type
+        {
+            continue;
+        }
+        n = n.checked_add(1).ok_or(ProcessError::ProcessPairInvalid)?;
+    }
+    Ok(n)
+}
+
+fn count_inventory_inputs(expected: &ProcessLockArgs, process_script: &Script) -> Result<usize> {
+    let mut n = 0usize;
+    for i in 0.. {
+        let lock = match load_cell_lock(i, Source::Input) {
+            Ok(lock) => lock,
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        };
+        if lock.code_hash() != process_script.code_hash()
+            || lock.hash_type() != process_script.hash_type()
+        {
+            continue;
+        }
+        let Ok(args) = ProcessLockArgs::decode(&lock.args().raw_data()) else {
+            continue;
+        };
+        if args.is_inventory()
+            && args.cid_code_hash == expected.cid_code_hash
+            && args.cid_hash_type == expected.cid_hash_type
+        {
+            n = n.checked_add(1).ok_or(ProcessError::InventoryLock)?;
+        }
+    }
+    Ok(n)
 }
 
 fn verify_digest_outputs() -> Result<Option<&'static str>> {
@@ -344,10 +425,21 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
         load_cell_data(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
     let box_cap =
         load_cell_capacity(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
-    let typ = type_pair(&box_type);
-    let typ_ref = typ.as_ref().map(|(h, ht)| (h, *ht));
-    classify_box_cell(&packed_to_script(&box_lock), typ_ref, &box_data, &inventory)
-        .map_err(|_| ProcessError::InventoryLock)?;
+    if count_peer_states()? != 1 {
+        return Err(ProcessError::ProcessPairInvalid.into());
+    }
+    if count_inventory_inputs(&inventory, &process_script)? != 1 {
+        return Err(ProcessError::InventoryLock.into());
+    }
+    let box_type_key = type_key(&box_type);
+    let typ_code = box_type_key.as_ref().map(type_code_ref);
+    classify_box_cell(
+        &packed_to_script(&box_lock),
+        typ_code,
+        &box_data,
+        &inventory,
+    )
+    .map_err(|_| ProcessError::InventoryLock)?;
 
     let mut payment_ok = false;
     let mut spore_ok = false;
@@ -367,7 +459,7 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
             load_cell_data(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
         let typ =
             load_cell_type(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
-        let typ_pair = type_pair(&typ);
+        let typ_key = type_key(&typ);
         if payment_matches_treasury(
             &packed_to_script(&lock),
             cap,
@@ -384,11 +476,11 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
         if spore_transfer_matches(
             &packed_to_script(&lock),
             cap,
-            typ_pair.as_ref().map(|(h, ht)| (h, *ht)),
+            typ_key.as_ref().map(type_ref),
             &data,
             &payload.beneficiary,
             box_cap,
-            typ_ref,
+            box_type_key.as_ref().map(type_ref),
             &box_data,
         ) {
             if spore_ok {
@@ -408,12 +500,24 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
     Ok(None)
 }
 
-/// 库存 lock 组：只允许在同一笔已校验的状态 Transfer 里，把 payload 指定的盒子转给受益人。
+/// 库存 lock 组：只允许烧掉 payload 指定的那一个盒子，且同一笔交易里必须有唯一的状态 Transfer。
 fn verify_inventory_burn() -> Result<Option<&'static str>> {
-    // 必须存在一个非库存的本 Process 状态 cell 出现在 inputs 和 outputs（TYPE_ID 连续）。
+    let input_indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
+    let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;
+    // All inventory cells share the same lock (salt = inv). More than one input
+    // would let a single digest release or melt extra boxes.
+    if input_indices.len() != 1 || !output_indices.is_empty() {
+        return Err(ProcessError::InventoryLock.into());
+    }
+
     let ours = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
     let inv_args = our_process_lock_args()?;
-    let mut state_seen = false;
+    let this_op = load_input_out_point(input_indices[0], Source::Input)
+        .map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let this_hash: [u8; 32] = this_op.tx_hash().unpack();
+    let this_index: u32 = this_op.index().unpack();
+
+    let mut peer_type_hash: Option<[u8; 32]> = None;
     for i in 0.. {
         let lock = match load_cell_lock(i, Source::Input) {
             Ok(lock) => lock,
@@ -438,13 +542,13 @@ fn verify_inventory_burn() -> Result<Option<&'static str>> {
         let Some(typ) = typ else {
             continue;
         };
-        let hash: [u8; 32] = typ.calc_script_hash().unpack();
         let typ_code: [u8; 32] = typ.code_hash().unpack();
         let typ_ht: u8 = typ.hash_type().into();
         if !is_type_id_script(&typ_code, typ_ht) {
             continue;
         }
-        // matching output
+        let hash: [u8; 32] = typ.calc_script_hash().unpack();
+        let mut state_out = false;
         for j in 0.. {
             let out_lock = match load_cell_lock(j, Source::Output) {
                 Ok(l) => l,
@@ -461,17 +565,55 @@ fn verify_inventory_burn() -> Result<Option<&'static str>> {
             };
             let out_hash: [u8; 32] = out_typ.calc_script_hash().unpack();
             if out_hash == hash {
-                state_seen = true;
+                state_out = true;
                 break;
             }
         }
+        if !state_out {
+            return Err(ProcessError::InventoryLock.into());
+        }
+        if peer_type_hash.is_some() {
+            return Err(ProcessError::InventoryLock.into());
+        }
+        peer_type_hash = Some(hash);
     }
-    if !state_seen {
-        return Err(ProcessError::InventoryLock.into());
+    let type_hash = peer_type_hash.ok_or(ProcessError::InventoryLock)?;
+
+    // Bind this burned cell to the unique Intention that names it.
+    let expected_cid = inv_args;
+    let mut found_box = false;
+    for i in 0.. {
+        let lock = match load_cell_lock(i, Source::Input) {
+            Ok(lock) => lock,
+            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        };
+        let raw = lock.args().raw_data();
+        if raw.len() <= PROCESS_TYPE_HASH_LEN {
+            continue;
+        }
+        let Ok(cid) = CidArgs::decode(&raw) else {
+            continue;
+        };
+        if cid.process_type_hash != type_hash {
+            continue;
+        }
+        let code_hash: [u8; 32] = lock.code_hash().unpack();
+        let hash_type: u8 = lock.hash_type().into();
+        if !expected_cid.matches_intention_lock(&code_hash, hash_type) {
+            return Err(ProcessError::CidLockMismatch.into());
+        }
+        let payload = BlindboxPayload::decode(&cid.entry.payload.data)
+            .map_err(|_| ProcessError::BeneficiaryMissing)?;
+        if payload.box_out_point.tx_hash != this_hash || payload.box_out_point.index != this_index {
+            return Err(ProcessError::InventoryLock.into());
+        }
+        if found_box {
+            return Err(ProcessError::BatchCountInvalid.into());
+        }
+        found_box = true;
     }
-    // 状态组的 digest 规则会检查盒子和受益人；这里只要求本 lock 组没有输出（Burn）。
-    let outs = this_script_indices(Source::Output, ScriptPlace::Lock)?;
-    if !outs.is_empty() {
+    if !found_box {
         return Err(ProcessError::InventoryLock.into());
     }
     Ok(None)

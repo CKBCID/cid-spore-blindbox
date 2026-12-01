@@ -259,16 +259,20 @@ pub fn payment_matches_treasury(
     *lock == treasury_lock() && !type_is_some && data.is_empty() && capacity == expected
 }
 
-/// Spore 转移：除 lock 改为受益人外，type / data / capacity 必须不变。
+/// Type script identity used when comparing a Spore transfer.
+/// The third field is type args (Spore ID). Code hash + hash_type alone is not enough.
+pub type TypeRef<'a> = (&'a [u8; 32], u8, &'a [u8]);
+
+/// Spore 转移：除 lock 改为受益人外，type（含 args / Spore ID）、data、capacity 必须不变。
 #[allow(clippy::too_many_arguments)]
 pub fn spore_transfer_matches(
     out_lock: &Script,
     out_capacity: u64,
-    out_type: Option<(&[u8; 32], u8)>,
+    out_type: Option<TypeRef>,
     out_data: &[u8],
     beneficiary: &Script,
     in_capacity: u64,
-    in_type: Option<(&[u8; 32], u8)>,
+    in_type: Option<TypeRef>,
     in_data: &[u8],
 ) -> bool {
     out_lock == beneficiary
@@ -316,6 +320,35 @@ mod tests {
     fn payload_roundtrip() {
         let p = payload();
         assert_eq!(BlindboxPayload::decode(&p.encode().unwrap()).unwrap(), p);
+    }
+
+    #[test]
+    fn spore_type_args_are_part_of_transfer_identity() {
+        let bene = beneficiary();
+        let code = SPORE_TYPE_CODE_HASH_TESTNET;
+        let data = b"spore-demo".as_slice();
+        let id_a: &[u8] = &[0x51; 32];
+        let id_b: &[u8] = &[0x52; 32];
+        assert!(spore_transfer_matches(
+            &bene,
+            200_0000_0000,
+            Some((&code, 2, id_a)),
+            data,
+            &bene,
+            200_0000_0000,
+            Some((&code, 2, id_a)),
+            data,
+        ));
+        assert!(!spore_transfer_matches(
+            &bene,
+            200_0000_0000,
+            Some((&code, 2, id_b)),
+            data,
+            &bene,
+            200_0000_0000,
+            Some((&code, 2, id_a)),
+            data,
+        ));
     }
 
     #[test]
@@ -456,24 +489,25 @@ mod tests {
         assert!(payment_matches_treasury(&tre, 100, false, &[], 100));
         assert!(!payment_matches_treasury(&tre, 99, false, &[], 100));
         let b = beneficiary();
+        let spore_id: &[u8] = &[0x51; 32];
         assert!(spore_transfer_matches(
             &b,
             7,
-            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
             &[9],
             &b,
             7,
-            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
             &[9],
         ));
         assert!(!spore_transfer_matches(
             &b,
             7,
-            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
             &[9],
             &b,
             7,
-            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2)),
+            Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
             &[8],
         ));
     }
