@@ -36,6 +36,8 @@ payload 的 molecule 布局（见 `crates/cid-spore-blindbox-policy` 的 `Blindb
 1. 受益人 `Script`（开箱后 Spore 转到这个 lock）
 2. 目标盒子 `OutPoint`（`tx_hash` + `index`）
 
+受益人应使用能花费 Spore 的钱包 lock。Process 拒绝订单使用的 CID lock 作为受益人，也拒绝已公布的 testnet CID v0.1.4 二进制的 `data`、`data1` 和 `data2` 别名。这些地址会在 filter 被判为 reason 6，assemble 和链上校验也会拒绝。
+
 官方 CID CLI 目前只能写「受益人 Script」这一种 payload，**组不出**本案例的 payload。Dapp 需要自己编码 Intention，不要把未合并的合约 CLI 改动当成已经可用。
 
 资产限制：

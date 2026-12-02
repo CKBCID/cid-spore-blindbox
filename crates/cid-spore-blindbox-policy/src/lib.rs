@@ -40,6 +40,12 @@ pub const MAX_SPORE_DATA_LEN: usize = 128 * 1024;
 /// filter 在分子解码前拒绝过长的 CID lock args，避免单个 Intention 把整桶 filter 撑爆。
 pub const MAX_INTENTION_LOCK_ARGS_LEN: usize = 2048;
 
+/// Published testnet CID v0.1.4 executable data hash, from the pinned deployment manifest.
+pub const CID_V0_1_4_DATA_HASH: [u8; 32] = [
+    0x81, 0x6d, 0x27, 0x9f, 0x64, 0xd0, 0x05, 0x33, 0xc6, 0x1a, 0x5c, 0x85, 0x1e, 0xd5, 0xce, 0x5c,
+    0x62, 0x85, 0xc5, 0xdc, 0xc8, 0xb3, 0x25, 0x35, 0x05, 0x43, 0x2d, 0x05, 0xaa, 0x11, 0xe2, 0xa4,
+];
+
 /// Testnet Spore type 脚本 data hash（`hash_type = data1`）。
 /// 部署前请再对一次 <https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol>。
 pub const SPORE_TYPE_CODE_HASH_TESTNET: [u8; 32] = [
@@ -132,7 +138,24 @@ pub fn fee_from_tx_molecule_len(molecule_len: u64) -> u64 {
 
 #[inline]
 pub fn is_supported_script_hash_type(hash_type: u8) -> bool {
-    matches!(hash_type, 0 | 1 | 2 | 4)
+    hash_type == cid_protocol::SCRIPT_HASH_TYPE_TYPE || is_data_hash_type(hash_type)
+}
+
+fn is_data_hash_type(hash_type: u8) -> bool {
+    matches!(
+        hash_type,
+        0 | cid_protocol::SCRIPT_HASH_TYPE_DATA1 | cid_protocol::SCRIPT_HASH_TYPE_DATA2
+    )
+}
+
+fn is_cid_beneficiary(beneficiary: &Script, intention_lock: &Script) -> bool {
+    let beneficiary_uses_data_hash = is_data_hash_type(beneficiary.hash_type);
+    if beneficiary_uses_data_hash && beneficiary.code_hash == CID_V0_1_4_DATA_HASH {
+        return true;
+    }
+    beneficiary.code_hash == intention_lock.code_hash
+        && (beneficiary.hash_type == intention_lock.hash_type
+            || (beneficiary_uses_data_hash && is_data_hash_type(intention_lock.hash_type)))
 }
 
 /// 官方 Spore type（testnet 或 mainnet data1）。
@@ -344,7 +367,9 @@ pub fn classify_intention(
     let Ok(payload) = BlindboxPayload::decode(&cid.entry.payload.data) else {
         return FILTER_MALFORMED_DIGEST;
     };
-    if !is_supported_script_hash_type(payload.beneficiary.hash_type) {
+    if !is_supported_script_hash_type(payload.beneficiary.hash_type)
+        || is_cid_beneficiary(&payload.beneficiary, lock)
+    {
         return FILTER_MALFORMED_DIGEST;
     }
 

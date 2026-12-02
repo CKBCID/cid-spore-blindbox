@@ -8,8 +8,8 @@ use cid_process_executor::{MockHost, ProcessExecutor};
 use cid_protocol::{CidArgs, Payload, Script as CidScript};
 use cid_spore_blindbox_policy::{
     occupied_shannons, pack_bytes, pack_table, treasury_lock, BlindboxPayload, BoxOutPoint,
-    ProcessLockArgs, MAX_SPORE_DATA_LEN, MIN_DEPOSIT_CAPACITY, SPORE_TESTNET_DEP_TX_HASH,
-    SPORE_TYPE_CODE_HASH_TESTNET,
+    ProcessLockArgs, CID_V0_1_4_DATA_HASH, MAX_SPORE_DATA_LEN, MIN_DEPOSIT_CAPACITY,
+    SPORE_TESTNET_DEP_TX_HASH, SPORE_TYPE_CODE_HASH_TESTNET,
 };
 use ckb_chain_spec::consensus::ConsensusBuilder;
 use ckb_cinnabar_calculator::re_exports::ckb_hash::blake2b_256;
@@ -238,10 +238,7 @@ fn assembled_digest(
 ) -> ResolvedTransaction {
     let elf = process_elf();
     let cid = include_bytes!("../binaries/cid_testnet_v0.1.4");
-    assert_eq!(
-        hex_digest(blake2b_256(cid)),
-        "816d279f64d00533c61a5c851ed5ce5c6285c5dcc8b3253505432d05aa11e2a4"
-    );
+    assert_eq!(blake2b_256(cid), CID_V0_1_4_DATA_HASH);
     let cid_code_type = type_id([0x11; 32]);
     let cid_hash: [u8; 32] = cid_code_type.calc_script_hash().unpack();
     let process_code_type = type_id([0x12; 32]);
@@ -422,6 +419,35 @@ fn vm_runs_assembled_digest_with_real_cid_and_spore_at_the_size_limit() {
         .expect("all digest scripts pass");
 }
 
+#[ignore = "requires RISC-V guest and the vm feature; run make test"]
+#[test]
+fn vm_state_lock_rejects_cid_beneficiaries_in_the_intention() {
+    let resolved = assembled_digest(256, |capacity| capacity + CAP);
+    let intention_lock = resolved.resolved_inputs[0].cell_output.lock();
+    let mut cid = CidArgs::decode(&intention_lock.args().raw_data()).unwrap();
+    let mut payload = BlindboxPayload::decode(&cid.entry.payload.data).unwrap();
+    for (code_hash, hash_type) in [
+        (
+            intention_lock.code_hash().unpack(),
+            intention_lock.hash_type().into(),
+        ),
+        (CID_V0_1_4_DATA_HASH, ScriptHashType::Data2 as u8),
+    ] {
+        payload.beneficiary.code_hash = code_hash;
+        payload.beneficiary.hash_type = hash_type;
+        cid.entry.payload.data = payload.encode().unwrap();
+        let lock = intention_lock
+            .clone()
+            .as_builder()
+            .args(cid.encode().unwrap().pack())
+            .build();
+        let mut case = resolved.clone();
+        let input = &mut case.resolved_inputs[0].cell_output;
+        *input = input.clone().as_builder().lock(lock).build();
+        assert_input_lock_exit(case, 1, 34);
+    }
+}
+
 fn check_digest_rejects_underpayment(listing_price: impl FnOnce(u64) -> u64) {
     let mut resolved = assembled_digest(256, listing_price);
     let payment_input = &mut resolved.resolved_inputs[0].cell_output;
@@ -493,10 +519,6 @@ fn assert_input_lock_exit(resolved: ResolvedTransaction, input_index: usize, exp
         .find(|(_, group)| group.script.calc_script_hash() == lock_hash)
         .expect("input lock script group");
     assert_eq!(group_exit(&verifier, group).unwrap(), expected);
-}
-
-fn hex_digest(bytes: [u8; 32]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[ignore = "requires RISC-V guest and the vm feature; run make test"]

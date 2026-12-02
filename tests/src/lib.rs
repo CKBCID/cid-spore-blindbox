@@ -14,9 +14,13 @@ use cid_intention_filter::{
     FilterRequest, FILTER_ACCEPTED, FILTER_DEPOSIT_BELOW_MINIMUM, FILTER_MALFORMED_DIGEST,
     FILTER_UNSUPPORTED_ASSET,
 };
-use cid_protocol::{CidArgs, Payload, Script, SCRIPT_HASH_TYPE_TYPE, XUDT_CODE_HASH};
+use cid_protocol::{
+    CidArgs, Payload, Script, SCRIPT_HASH_TYPE_DATA1, SCRIPT_HASH_TYPE_DATA2,
+    SCRIPT_HASH_TYPE_TYPE, XUDT_CODE_HASH,
+};
 use cid_spore_blindbox_policy::{
-    classify_intention, occupied_shannons, BlindboxPayload, BoxOutPoint, MIN_DEPOSIT_CAPACITY,
+    classify_intention, occupied_shannons, BlindboxPayload, BoxOutPoint, CID_V0_1_4_DATA_HASH,
+    MIN_DEPOSIT_CAPACITY,
 };
 
 fn payload() -> BlindboxPayload {
@@ -63,6 +67,60 @@ fn filter_wire_roundtrip() {
 #[test]
 fn spent_box_payload_is_still_filter_accepted() {
     let lock = intention_lock([0xA1; 32], payload());
+    assert_eq!(
+        classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+        FILTER_ACCEPTED
+    );
+}
+
+#[test]
+fn filter_rejects_the_intention_cid_lock_as_beneficiary() {
+    let mut payload = payload();
+    payload.beneficiary = Script {
+        code_hash: [0xC1; 32],
+        hash_type: SCRIPT_HASH_TYPE_TYPE,
+        args: vec![],
+    };
+    let lock = intention_lock([0xA1; 32], payload);
+    assert_eq!(
+        classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+        FILTER_MALFORMED_DIGEST
+    );
+}
+
+#[test]
+fn filter_rejects_all_data_hash_aliases_of_testnet_cid() {
+    for hash_type in [0, SCRIPT_HASH_TYPE_DATA1, SCRIPT_HASH_TYPE_DATA2] {
+        let mut payload = payload();
+        payload.beneficiary.code_hash = CID_V0_1_4_DATA_HASH;
+        payload.beneficiary.hash_type = hash_type;
+        let lock = intention_lock([0xA1; 32], payload);
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+            FILTER_MALFORMED_DIGEST
+        );
+    }
+}
+
+#[test]
+fn filter_rejects_a_data_bound_cid_lock_across_vm_versions() {
+    let mut payload = payload();
+    payload.beneficiary.code_hash = [0xC1; 32];
+    payload.beneficiary.hash_type = SCRIPT_HASH_TYPE_DATA2;
+    let mut lock = intention_lock([0xA1; 32], payload);
+    lock.hash_type = SCRIPT_HASH_TYPE_DATA1;
+    assert_eq!(
+        classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+        FILTER_MALFORMED_DIGEST
+    );
+}
+
+#[test]
+fn filter_accepts_data2_with_the_same_bytes_as_the_cid_type_hash() {
+    let mut payload = payload();
+    payload.beneficiary.code_hash = [0xC1; 32];
+    payload.beneficiary.hash_type = SCRIPT_HASH_TYPE_DATA2;
+    let lock = intention_lock([0xA1; 32], payload);
     assert_eq!(
         classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
         FILTER_ACCEPTED
@@ -514,7 +572,46 @@ mod guest {
         ));
     }
 
-    fn host_without_box() -> (MockHost, Vec<u8>, [u8; 32]) {
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_rejects_cid_beneficiaries_before_looking_up_the_box() {
+        let exec = ProcessExecutor::new(require_bin());
+        for (code_hash, hash_type) in [
+            (TEST_CID_CODE_HASH, TEST_CID_HASH_TYPE),
+            (super::CID_V0_1_4_DATA_HASH, super::SCRIPT_HASH_TYPE_DATA2),
+        ] {
+            let mut payload = valid_payload([0x44; 32]);
+            payload.beneficiary.code_hash = code_hash;
+            payload.beneficiary.hash_type = hash_type;
+            let (host, draft, pth) = host_without_box(payload.clone());
+            let out_point = Transaction::from_slice(&draft)
+                .unwrap()
+                .raw()
+                .inputs()
+                .get(0)
+                .unwrap()
+                .previous_output();
+            let lock = cid_intention_lock(pth, payload);
+            let request = encode_filter_request(&FilterRequest {
+                cells: vec![FilterCell {
+                    out_point: out_point.as_slice().to_vec(),
+                    output: packed_intention_output(lock, MIN_DEPOSIT_CAPACITY),
+                    data: vec![],
+                }],
+            })
+            .unwrap();
+            assert_eq!(
+                exec.filter(&request).unwrap(),
+                vec![super::FILTER_MALFORMED_DIGEST]
+            );
+            assert!(matches!(
+                exec.assemble(&draft, host),
+                Err(ExecutorError::Incompatible(32))
+            ));
+        }
+    }
+
+    fn host_without_box(payload: BlindboxPayload) -> (MockHost, Vec<u8>, [u8; 32]) {
         let type_id = type_id_script(b"blindbox-state");
         let pth: [u8; 32] = type_id.calc_script_hash().unpack();
         let process_op = OutPoint::new_builder()
@@ -534,7 +631,7 @@ mod guest {
         );
         let intention_cell = intention_draft_cell(
             intent_op,
-            cid_intention_lock(pth, valid_payload([0x44; 32])),
+            cid_intention_lock(pth, payload),
             MIN_DEPOSIT_CAPACITY,
             None,
             vec![],
@@ -577,7 +674,7 @@ mod guest {
     #[test]
     fn guest_assemble_fails_when_box_is_not_live_and_is_not_a_filter_refund() {
         let exec = ProcessExecutor::new(require_bin());
-        let (host, draft, pth) = host_without_box();
+        let (host, draft, pth) = host_without_box(valid_payload([0x44; 32]));
         let lock = cid_intention_lock(pth, valid_payload([0x44; 32]));
         let output = packed_intention_output(lock, MIN_DEPOSIT_CAPACITY);
         let req = encode_filter_request(&FilterRequest {
