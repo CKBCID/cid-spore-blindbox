@@ -14,12 +14,14 @@ use cid_intention_filter::{
 };
 use cid_protocol::{is_type_id_script, CidArgs};
 use cid_spore_blindbox_policy::{
-    classify_box_cell, fee_from_tx_molecule_len, occupied_shannons, pack_transfer_spore_witness,
-    spore_code_dep, treasury_lock, BlindboxPayload, ProcessLockArgs, MAX_SPORE_DATA_LEN,
+    classify_box_cell, digest_tx_molecule_len, fee_from_tx_molecule_len, occupied_shannons,
+    pack_digest_transaction, pack_transfer_spore_witness, spore_beneficiary_rejected,
+    spore_code_dep, treasury_lock, BlindboxPayload, DigestTx, MolDep, MolInput, MolOutput,
+    MolScript, PackFailure, ProcessLockArgs, MAX_CODE_DEP_DATA_LEN, MAX_SPORE_DATA_LEN,
 };
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
 use ckb_std::ckb_types::packed::{
-    Byte32, Bytes, CellDep, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
+    Byte32, Bytes, CellDep, CellInput, CellOutput, OutPoint, Script, Transaction,
 };
 use ckb_std::ckb_types::prelude::*;
 
@@ -128,19 +130,23 @@ pub fn assemble_handler(
         .map_err(|_| ProcessError::BeneficiaryMissing)?;
 
     let box_op = packed_out_point(&payload.box_out_point.tx_hash, payload.box_out_point.index);
-    let mut box_cell = host::get_live_box(&box_op)?;
+    // Lock, type, and length before any full copy of the Spore payload.
+    let box_output = host::get_live_output(&box_op)?;
     let process_lock = process.output.lock();
     let process_code: [u8; 32] = process_lock.code_hash().unpack();
     let process_ht: u8 = process_lock.hash_type().into();
-    let box_lock = box_cell.output.lock();
+    let box_lock = box_output.lock();
     let box_code: [u8; 32] = box_lock.code_hash().unpack();
     let box_ht: u8 = box_lock.hash_type().into();
     if box_code != process_code || box_ht != process_ht {
         return Err(ProcessError::InventoryLock);
     }
-    let inventory =
-        ProcessLockArgs::inventory(expected_cid.cid_code_hash, expected_cid.cid_hash_type);
-    let box_type = box_cell.output.type_().to_opt();
+    let inventory = ProcessLockArgs::inventory(
+        expected_cid.cid_code_hash,
+        expected_cid.cid_hash_type,
+        process_type_hash,
+    );
+    let box_type = box_output.type_().to_opt();
     let type_code: Option<[u8; 32]> = box_type.as_ref().map(|t| t.code_hash().unpack());
     let type_ht: Option<u8> = box_type.as_ref().map(|t| t.hash_type().into());
     let type_args = box_type.as_ref().map(|t| t.args().raw_data().to_vec());
@@ -148,20 +154,20 @@ pub fn assemble_handler(
         (Some(code), Some(ht), Some(args)) => Some((code, ht, args)),
         _ => None,
     };
-    classify_box_cell(
-        &packed_to_script(&box_lock),
-        typ_ref,
-        &box_cell.data,
-        &inventory,
-    )
-    .map_err(|_| ProcessError::InventoryLock)?;
-
-    if box_cell.data.len() > MAX_SPORE_DATA_LEN {
+    let data_len = host::cell_data_len(&box_op)?;
+    if data_len > MAX_SPORE_DATA_LEN {
         return Err(ProcessError::SporeTransferInvalid);
     }
+    classify_box_cell(&packed_to_script(&box_lock), typ_ref, data_len, &inventory)
+        .map_err(|_| ProcessError::InventoryLock)?;
 
     let beneficiary = packed_script(&payload.beneficiary)?;
-    if beneficiary.code_hash() == process_lock.code_hash() {
+    if spore_beneficiary_rejected(
+        &payload.beneficiary,
+        &process_code,
+        &expected_cid.cid_code_hash,
+        expected_cid.cid_hash_type,
+    ) {
         return Err(ProcessError::BeneficiaryMissing);
     }
     let treasury = packed_script(&treasury_lock())?;
@@ -174,9 +180,12 @@ pub fn assemble_handler(
     {
         return Err(ProcessError::SporeTransferInvalid);
     }
-    inputs.push(CellInput::new_builder().previous_output(box_op).build());
-    let typ = box_cell
-        .output
+    inputs.push(
+        CellInput::new_builder()
+            .previous_output(box_op.clone())
+            .build(),
+    );
+    let typ = box_output
         .type_()
         .to_opt()
         .ok_or(ProcessError::SporeTransferInvalid)?;
@@ -187,105 +196,92 @@ pub fn assemble_handler(
     let mut spore_id = [0u8; 32];
     spore_id.copy_from_slice(&typ_args);
     let script_hash: [u8; 32] = typ.calc_script_hash().unpack();
+    // A replacement dep is hashed and dropped before the transaction buffer exists.
     let cell_deps = ensure_spore_code_dep(raw.cell_deps(), typ.code_hash().as_slice())?;
     let cobuild = pack_transfer_spore_witness(
         &[0u8; 32],
         &script_hash,
         &spore_id,
-        box_cell.output.lock().as_slice(),
+        box_output.lock().as_slice(),
         beneficiary.as_slice(),
     );
-    // One SighashAll among input witnesses; put it on the inventory input (last).
-    let mut witnesses: Vec<Bytes> = (0..inputs.len()).map(|_| Bytes::default()).collect();
-    *witnesses.last_mut().ok_or(ProcessError::InventoryLock)? = Bytes::from(cobuild);
 
     let intention_cap: u64 = capacity;
-    let spore_out = box_cell
-        .output
-        .clone()
-        .as_builder()
-        .lock(beneficiary.clone())
-        .build();
-    let box_cap: u64 = box_cell.output.capacity().unpack();
-    let spore_occupied = occupied_capacity_shannons(&spore_out, box_cell.data.len());
+    let spore_out = box_output.clone().as_builder().lock(beneficiary).build();
+    let box_cap: u64 = box_output.capacity().unpack();
+    let spore_occupied = occupied_capacity_shannons(&spore_out, data_len);
     if box_cap < spore_occupied {
         return Err(ProcessError::CapacityInsufficient);
     }
-    let spore_data = core::mem::take(&mut box_cell.data);
     let payment_out = CellOutput::new_builder()
         .capacity(pack_u64(intention_cap))
         .lock(treasury)
         .build();
 
-    // Size the fee with empty Spore data so the guest does not hold two full
-    // 128 KiB serializations at once. Molecule Bytes is 4 + payload, so the
-    // real transaction is exactly spore_data.len() bytes longer.
-    let first = Transaction::new_builder()
-        .raw(
-            RawTransaction::new_builder()
-                .version(raw.version())
-                .cell_deps(cell_deps.clone())
-                .header_deps(raw.header_deps())
-                .inputs(inputs.clone().pack())
-                .outputs(
-                    vec![
-                        process.output.clone(),
-                        payment_out.clone(),
-                        spore_out.clone(),
-                    ]
-                    .pack(),
-                )
-                .outputs_data(
-                    vec![process.data.clone(), Vec::<u8>::new(), Vec::<u8>::new()]
-                        .into_iter()
-                        .map(Bytes::from)
-                        .pack(),
-                )
-                .build(),
-        )
-        .witnesses(witnesses.clone().pack())
-        .build();
-
-    let fee = fee_from_tx_molecule_len(
-        (first.as_slice().len() as u64)
-            .checked_add(spore_data.len() as u64)
-            .ok_or(ProcessError::CapacityInsufficient)?,
-    );
-    drop(first);
     let process_cap: u64 = process.output.capacity().unpack();
     let occupied = occupied_capacity_shannons(&process.output, process.data.len());
+    let deps_mol = mol_deps(&cell_deps);
+    let headers = header_hashes(&raw);
+    let inputs_mol = mol_inputs(&inputs);
+    let mut witness_refs: Vec<&[u8]> = vec![&[]; inputs.len()];
+    let last = witness_refs.len().saturating_sub(1);
+    witness_refs[last] = cobuild.as_slice();
+    let version: u32 = raw.version().unpack();
+    // Capacity is a fixed-width integer, so this length is the final molecule length.
+    let provisional = [
+        OwnedOutput::from_output(&process.output),
+        OwnedOutput::from_output(&payment_out),
+        OwnedOutput::from_output(&spore_out),
+    ];
+    let tx_len = {
+        let provisional_mol = [
+            provisional[0].mol(),
+            provisional[1].mol(),
+            provisional[2].mol(),
+        ];
+        digest_tx_molecule_len(&DigestTx {
+            version,
+            deps: &deps_mol,
+            header_deps: &headers,
+            inputs: &inputs_mol,
+            outputs: &provisional_mol,
+            process_data: &process.data,
+            payment_data: &[],
+            spore_len: data_len,
+            witnesses: &witness_refs,
+        })
+        .map_err(|_| ProcessError::CapacityInsufficient)?
+    };
+    let fee = fee_from_tx_molecule_len(tx_len as u64);
     let recreate_cap = process_cap
         .checked_sub(fee)
         .ok_or(ProcessError::CapacityInsufficient)?;
     if recreate_cap < occupied {
         return Err(ProcessError::CapacityInsufficient);
     }
-    let recreate = process
-        .output
-        .clone()
-        .as_builder()
-        .capacity(pack_u64(recreate_cap))
-        .build();
-
-    let tx = Transaction::new_builder()
-        .raw(
-            RawTransaction::new_builder()
-                .version(raw.version())
-                .cell_deps(cell_deps)
-                .header_deps(raw.header_deps())
-                .inputs(inputs.pack())
-                .outputs(vec![recreate, payment_out, spore_out].pack())
-                .outputs_data(
-                    vec![process.data.clone(), Vec::<u8>::new(), spore_data.clone()]
-                        .into_iter()
-                        .map(Bytes::from)
-                        .pack(),
-                )
-                .build(),
-        )
-        .witnesses(witnesses.pack())
-        .build();
-    Ok(tx.as_slice().to_vec())
+    let mut recreate = provisional[0].clone();
+    recreate.capacity = recreate_cap;
+    let finals = [recreate, provisional[1].clone(), provisional[2].clone()];
+    let final_mol = [finals[0].mol(), finals[1].mol(), finals[2].mol()];
+    let packed = pack_digest_transaction(
+        &DigestTx {
+            version,
+            deps: &deps_mol,
+            header_deps: &headers,
+            inputs: &inputs_mol,
+            outputs: &final_mol,
+            process_data: &process.data,
+            payment_data: &[],
+            spore_len: data_len,
+            witnesses: &witness_refs,
+        },
+        |hole| host::read_cell_data_into(&box_op, hole),
+    )
+    .map_err(|err| match err {
+        PackFailure::Overflow => ProcessError::CapacityInsufficient,
+        PackFailure::Write(err) => err,
+    })?;
+    Ok(packed)
 }
 
 trait HostCellExt {
@@ -336,22 +332,30 @@ fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> u64 {
     occupied_shannons(lock.args().raw_data().len(), type_args_len, data_len)
 }
 
-/// draft 没带 Spore 代码 cell 时补上；已经有同一个 outpoint 则不重复插入。
+/// Keep a draft code dep whose cell data matches the Spore type hash.
+/// The pinned outpoint is only the fallback. A dep_group at that outpoint does
+/// not count. Missing or oversized cells are not matches and do not abort.
 fn ensure_spore_code_dep(
     deps: ckb_std::ckb_types::packed::CellDepVec,
     type_code_hash: &[u8],
-) -> Result<ckb_std::ckb_types::packed::CellDepVec, ProcessError> {
+) -> Result<Vec<CellDep>, ProcessError> {
     let wanted = spore_code_dep(type_code_hash).ok_or(ProcessError::SporeTransferInvalid)?;
     let mut all: Vec<CellDep> = deps.into_iter().collect();
-    let present = all.iter().any(|dep| {
+    let pinned = all.iter().any(|dep| {
         let op = dep.out_point();
         let hash: [u8; 32] = op.tx_hash().unpack();
         let index: u32 = op.index().unpack();
         let dep_type: u8 = dep.dep_type().into();
-        // 同一个 outpoint 若被标成 dep_group，代码仍然加载不到，不能当成已经插入。
         hash == wanted.tx_hash && index == wanted.index && dep_type == 0
     });
-    if !present {
+    if pinned {
+        return Ok(all);
+    }
+    let replacement = all.iter().any(|dep| {
+        let dep_type: u8 = dep.dep_type().into();
+        dep_type == 0 && code_dep_data_matches(dep, type_code_hash)
+    });
+    if !replacement {
         all.push(
             CellDep::new_builder()
                 .out_point(packed_out_point(&wanted.tx_hash, wanted.index))
@@ -359,7 +363,110 @@ fn ensure_spore_code_dep(
                 .build(),
         );
     }
-    Ok(all.pack())
+    Ok(all)
+}
+
+fn code_dep_data_matches(dep: &CellDep, code_hash: &[u8]) -> bool {
+    let op = dep.out_point();
+    let len = match host::cell_data_len(&op) {
+        Ok(len) => len,
+        Err(_) => return false,
+    };
+    if len == 0 || len > MAX_CODE_DEP_DATA_LEN {
+        return false;
+    }
+    let mut data = alloc::vec![0u8; len];
+    if host::read_cell_data_into(&op, &mut data).is_err() {
+        return false;
+    }
+    ckb_hash::blake2b_256(&data).as_slice() == code_hash
+}
+
+#[derive(Clone)]
+struct OwnedScript {
+    code_hash: [u8; 32],
+    hash_type: u8,
+    args: Vec<u8>,
+}
+
+impl OwnedScript {
+    fn from_script(script: &Script) -> Self {
+        Self {
+            code_hash: script.code_hash().unpack(),
+            hash_type: script.hash_type().into(),
+            args: script.args().raw_data().to_vec(),
+        }
+    }
+
+    fn mol(&self) -> MolScript<'_> {
+        MolScript {
+            code_hash: self.code_hash,
+            hash_type: self.hash_type,
+            args: &self.args,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OwnedOutput {
+    capacity: u64,
+    lock: OwnedScript,
+    type_script: Option<OwnedScript>,
+}
+
+impl OwnedOutput {
+    fn from_output(output: &CellOutput) -> Self {
+        Self {
+            capacity: output.capacity().unpack(),
+            lock: OwnedScript::from_script(&output.lock()),
+            type_script: output
+                .type_()
+                .to_opt()
+                .map(|t| OwnedScript::from_script(&t)),
+        }
+    }
+
+    fn mol(&self) -> MolOutput<'_> {
+        MolOutput {
+            capacity: self.capacity,
+            lock: self.lock.mol(),
+            type_script: self.type_script.as_ref().map(OwnedScript::mol),
+        }
+    }
+}
+
+fn mol_deps(deps: &[CellDep]) -> Vec<MolDep> {
+    deps.iter()
+        .map(|dep| {
+            let op = dep.out_point();
+            MolDep {
+                tx_hash: op.tx_hash().unpack(),
+                index: op.index().unpack(),
+                dep_type: dep.dep_type().into(),
+            }
+        })
+        .collect()
+}
+
+fn mol_inputs(inputs: &[CellInput]) -> Vec<MolInput> {
+    inputs
+        .iter()
+        .map(|input| {
+            let op = input.previous_output();
+            MolInput {
+                since: input.since().unpack(),
+                tx_hash: op.tx_hash().unpack(),
+                index: op.index().unpack(),
+            }
+        })
+        .collect()
+}
+
+fn header_hashes(raw: &ckb_std::ckb_types::packed::RawTransaction) -> Vec<[u8; 32]> {
+    raw.header_deps()
+        .into_iter()
+        .map(|hash| hash.unpack())
+        .collect()
 }
 
 fn read_stdin_capped(max: usize) -> Result<Vec<u8>, ProcessError> {

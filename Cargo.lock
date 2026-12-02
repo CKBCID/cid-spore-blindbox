@@ -289,6 +289,7 @@ version = "0.1.0"
 dependencies = [
  "cid-intention-filter",
  "cid-protocol",
+ "ckb-types 0.119.0",
  "serde",
  "serde_molecule",
 ]
@@ -316,6 +317,7 @@ dependencies = [
  "cid-protocol",
  "cid-spore-blindbox-policy",
  "ckb-cinnabar-verifier",
+ "ckb-hash 1.1.1",
  "ckb-ssri-std",
  "ckb-std",
 ]

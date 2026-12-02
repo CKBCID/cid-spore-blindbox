@@ -7,7 +7,8 @@ use cid_intention_filter::FILTER_ACCEPTED;
 use cid_protocol::{is_type_id_script, CidArgs, PROCESS_TYPE_HASH_LEN};
 use cid_spore_blindbox_policy::{
     classify_box_cell, fee_from_tx_molecule_len, occupied_shannons, payment_matches_treasury,
-    spore_transfer_matches, BlindboxPayload, ProcessLockArgs,
+    spore_beneficiary_rejected, spore_transfer_matches, BlindboxPayload, ProcessLockArgs,
+    MAX_SPORE_DATA_LEN,
 };
 use ckb_cinnabar_verifier::{
     this_script_indices, this_script_pattern, Result, ScriptPattern, ScriptPlace, Verification,
@@ -18,10 +19,12 @@ use ckb_std::{
         packed::Script,
         prelude::{Entity, Unpack},
     },
+    error::SysError,
     high_level::{
         load_cell, load_cell_capacity, load_cell_data, load_cell_lock, load_cell_type,
         load_input_out_point, load_script, load_transaction,
     },
+    syscalls,
 };
 
 use crate::Context;
@@ -394,6 +397,7 @@ fn count_inventory_inputs(expected: &ProcessLockArgs, process_script: &Script) -
             continue;
         };
         if args.is_inventory()
+            && args.instance_salt == expected.instance_salt
             && args.cid_code_hash == expected.cid_code_hash
             && args.cid_hash_type == expected.cid_hash_type
         {
@@ -403,14 +407,80 @@ fn count_inventory_inputs(expected: &ProcessLockArgs, process_script: &Script) -
     Ok(n)
 }
 
+fn count_tx_inputs() -> Result<usize> {
+    let mut n = 0usize;
+    for i in 0.. {
+        match load_cell_capacity(i, Source::Input) {
+            Ok(_) => {
+                n = n.checked_add(1).ok_or(ProcessError::ProcessPairInvalid)?;
+            }
+            Err(SysError::IndexOutOfBound) => break,
+            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+        }
+    }
+    Ok(n)
+}
+
+/// Length of one cell's data without allocating it.
+fn cell_data_len_at(index: usize, source: Source) -> Result<usize> {
+    let mut probe = [0u8; 1];
+    match syscalls::load_cell_data(&mut probe, 0, index, source) {
+        Ok(len) => Ok(len),
+        Err(SysError::LengthNotEnough(actual)) => Ok(actual),
+        Err(_) => Err(ProcessError::ProcessPairInvalid.into()),
+    }
+}
+
+fn load_data_exact(index: usize, source: Source, len: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.resize(len, 0);
+    if len == 0 {
+        return Ok(buf);
+    }
+    match syscalls::load_cell_data(&mut buf, 0, index, source) {
+        Ok(got) if got == len => Ok(buf),
+        _ => Err(ProcessError::ProcessPairInvalid.into()),
+    }
+}
+
+fn input_state_type_hash() -> Result<[u8; 32]> {
+    let indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
+    if indices.len() != 1 {
+        return Err(ProcessError::ProcessPairInvalid.into());
+    }
+    let typ =
+        load_cell_type(indices[0], Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let typ = typ.ok_or(ProcessError::TypeIdInvalid)?;
+    let code: [u8; 32] = typ.code_hash().unpack();
+    let hash_type: u8 = typ.hash_type().into();
+    if !is_type_id_script(&code, hash_type) {
+        return Err(ProcessError::TypeIdInvalid.into());
+    }
+    Ok(typ.calc_script_hash().unpack())
+}
+
 fn verify_digest_outputs() -> Result<Option<&'static str>> {
+    // Assembled shape is intention + state + the named box. An extra CID input
+    // can otherwise satisfy the treasury output and turn its capacity into fee.
+    if count_tx_inputs()? != 3 {
+        return Err(ProcessError::UnexpectedInput.into());
+    }
     let expected_cid = our_process_lock_args()?;
     let (_intent_idx, _cid, payload, intention_cap) = load_digest_intention()?;
-    let inventory =
-        ProcessLockArgs::inventory(expected_cid.cid_code_hash, expected_cid.cid_hash_type);
+    let state_type_hash = input_state_type_hash()?;
+    let inventory = ProcessLockArgs::inventory(
+        expected_cid.cid_code_hash,
+        expected_cid.cid_hash_type,
+        state_type_hash,
+    );
     let process_script = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
     let process_code: [u8; 32] = process_script.code_hash().unpack();
-    if payload.beneficiary.code_hash == process_code {
+    if spore_beneficiary_rejected(
+        &payload.beneficiary,
+        &process_code,
+        &expected_cid.cid_code_hash,
+        expected_cid.cid_hash_type,
+    ) {
         return Err(ProcessError::BeneficiaryMissing.into());
     }
     let mut output_count = 0usize;
@@ -454,8 +524,11 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
     }
     let box_type =
         load_cell_type(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
-    let box_data =
-        load_cell_data(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
+    let box_len = cell_data_len_at(box_idx, Source::Input)?;
+    if box_len > MAX_SPORE_DATA_LEN {
+        return Err(ProcessError::SporeTransferInvalid.into());
+    }
+    let box_data = load_data_exact(box_idx, Source::Input, box_len)?;
     let box_cap =
         load_cell_capacity(box_idx, Source::Input).map_err(|_| ProcessError::ProcessPairInvalid)?;
     if count_peer_states()? != 1 {
@@ -468,7 +541,7 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
     classify_box_cell(
         &packed_to_script(&box_lock),
         box_type_key.as_ref().map(type_ref),
-        &box_data,
+        box_data.len(),
         &inventory,
     )
     .map_err(|_| ProcessError::InventoryLock)?;
@@ -487,8 +560,11 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
         }
         let cap =
             load_cell_capacity(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
-        let data =
-            load_cell_data(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
+        let data_len = cell_data_len_at(i, Source::Output)?;
+        if data_len > MAX_SPORE_DATA_LEN {
+            return Err(ProcessError::SporeTransferInvalid.into());
+        }
+        let data = load_data_exact(i, Source::Output, data_len)?;
         let typ =
             load_cell_type(i, Source::Output).map_err(|_| ProcessError::ProcessPairInvalid)?;
         let typ_key = type_key(&typ);
@@ -536,6 +612,12 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
 
 /// 库存 lock 组：只允许烧掉 payload 指定的那一个盒子，且同一笔交易里必须有唯一的状态 Transfer。
 fn verify_inventory_burn() -> Result<Option<&'static str>> {
+    let input_count = count_tx_inputs()?;
+    // A fourth input is the treasury-sharing refund. Fewer than three inputs
+    // and no peer state is still a plain inventory failure (exit 43).
+    if input_count > 3 || (input_count != 3 && count_peer_states()? > 0) {
+        return Err(ProcessError::UnexpectedInput.into());
+    }
     let input_indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
     let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;
     // All inventory cells share the same lock (salt = inv). More than one input
@@ -551,6 +633,9 @@ fn verify_inventory_burn() -> Result<Option<&'static str>> {
     let this_hash: [u8; 32] = this_op.tx_hash().unpack();
     let this_index: u32 = this_op.index().unpack();
 
+    let bound_type_hash = inv_args
+        .inventory_state_type_hash()
+        .ok_or(ProcessError::InventoryLock)?;
     let mut peer_type_hash: Option<[u8; 32]> = None;
     for i in 0.. {
         let lock = match load_cell_lock(i, Source::Input) {
@@ -582,6 +667,9 @@ fn verify_inventory_burn() -> Result<Option<&'static str>> {
             continue;
         }
         let hash: [u8; 32] = typ.calc_script_hash().unpack();
+        if hash != bound_type_hash {
+            continue;
+        }
         let mut state_out = false;
         for j in 0.. {
             let out_lock = match load_cell_lock(j, Source::Output) {

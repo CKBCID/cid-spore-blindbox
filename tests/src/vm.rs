@@ -219,9 +219,10 @@ fn run_vm(
     assert!(!seen.is_empty(), "transaction had no script groups");
 }
 
-#[ignore = "requires RISC-V guest and the vm feature; run make test"]
-#[test]
-fn vm_digest_satisfies_process_lock_and_live_spore_type() {
+fn digest_fixture(
+    bound_state: Option<[u8; 32]>,
+    extra_refund: bool,
+) -> (TransactionSkeleton, FakeRpcClient, [u8; 32]) {
     let elf = process_elf();
     let spore_bin = spore_binary();
     let process_hash = blake2b_256(&elf);
@@ -238,17 +239,12 @@ fn vm_digest_satisfies_process_lock_and_live_spore_type() {
             .encode()
             .unwrap(),
     });
-    let inventory = packed_cid_script(&CidScript {
-        code_hash: process_hash,
-        hash_type: DATA1,
-        args: ProcessLockArgs::inventory(always_hash, DATA1)
-            .encode()
-            .unwrap(),
-    });
     let intention_lock_script = always_success_script(vec![0xA1]);
+    // Same code hash as the CID lock, but data2 is not that lock. Spore may
+    // still use it; the configured CID hash type stays data1.
     let beneficiary = packed_cid_script(&CidScript {
         code_hash: always_hash,
-        hash_type: DATA1,
+        hash_type: 4,
         args: vec![0xB1],
     });
     let state_type = Script::new_builder()
@@ -257,6 +253,17 @@ fn vm_digest_satisfies_process_lock_and_live_spore_type() {
         .args([0x99u8; 32].as_slice().pack())
         .build();
     let state_type_hash: [u8; 32] = state_type.calc_script_hash().unpack();
+    let inventory = packed_cid_script(&CidScript {
+        code_hash: process_hash,
+        hash_type: DATA1,
+        args: ProcessLockArgs::inventory(
+            always_hash,
+            DATA1,
+            bound_state.unwrap_or(state_type_hash),
+        )
+        .encode()
+        .unwrap(),
+    });
     let spore_id = [0x51u8; 32];
     let spore_type = Script::new_builder()
         .code_hash(SPORE_TYPE_CODE_HASH_TESTNET.pack())
@@ -268,7 +275,7 @@ fn vm_digest_satisfies_process_lock_and_live_spore_type() {
     let payload = BlindboxPayload {
         beneficiary: CidScript {
             code_hash: always_hash,
-            hash_type: DATA1,
+            hash_type: 4,
             args: vec![0xB1],
         },
         box_out_point: BoxOutPoint {
@@ -309,31 +316,97 @@ fn vm_digest_satisfies_process_lock_and_live_spore_type() {
         beneficiary.as_slice(),
     );
 
+    let mut inputs = vec![
+        input_cell(out_point([0x02; 32], 0), intent_in, vec![]),
+        input_cell(out_point([0x01; 32], 0), state_in.clone(), vec![]),
+        input_cell(box_op, box_in, spore_data.clone()),
+    ];
+    if extra_refund {
+        // Unrelated CID cell whose user lock is the treasury and whose capacity
+        // equals the payment output. Without an input-count check it becomes fee.
+        let refund_args = CidArgs::new(
+            [0xEE; 32],
+            treasury_lock(),
+            Payload {
+                data: payload.encode().unwrap(),
+            },
+        )
+        .encode()
+        .unwrap();
+        let refund_lock = always_success_script(vec![])
+            .as_builder()
+            .args(refund_args.pack())
+            .build();
+        inputs.push(input_cell(
+            out_point([0x08; 32], 0),
+            cell_output(CAP, refund_lock, None),
+            vec![],
+        ));
+    }
+    let mut witnesses = vec![
+        WitnessEx::default(),
+        WitnessEx::default(),
+        WitnessEx::new_plain(witness),
+    ];
+    if extra_refund {
+        witnesses.push(WitnessEx::default());
+    }
     let skeleton = TransactionSkeleton {
-        inputs: vec![
-            input_cell(out_point([0x02; 32], 0), intent_in, vec![]),
-            input_cell(out_point([0x01; 32], 0), state_in.clone(), vec![]),
-            input_cell(box_op, box_in, spore_data.clone()),
-        ],
+        inputs,
         outputs: vec![
             CellOutputEx::new(state_in, vec![]),
             CellOutputEx::new(payment, vec![]),
             CellOutputEx::new(spore_out, spore_data),
         ],
         celldeps: vec![process_dep, spore_dep, always_dep],
-        witnesses: vec![
-            WitnessEx::default(),
-            WitnessEx::default(),
-            WitnessEx::new_plain(witness),
-        ],
+        witnesses,
         headerdeps: vec![],
     };
+    (skeleton, rpc, process_hash)
+}
+
+#[ignore = "requires RISC-V guest and the vm feature; run make test"]
+#[test]
+fn vm_digest_satisfies_process_lock_and_live_spore_type() {
+    let (skeleton, rpc, _) = digest_fixture(None, false);
     let treasury = treasury_lock().code_hash;
     run_vm(skeleton, &rpc, |code| {
         if code == &treasury {
             // Placeholder treasury is hash_type=type with no preimage. The
             // Process already checks the output lock bytes; the VM cannot
             // resolve that code cell.
+            None
+        } else {
+            Some(0)
+        }
+    });
+}
+
+#[ignore = "requires RISC-V guest and the vm feature; run make test"]
+#[test]
+fn vm_inventory_bound_to_another_state_exits_43() {
+    let (skeleton, rpc, process_hash) = digest_fixture(Some([0xEE; 32]), false);
+    let treasury = treasury_lock().code_hash;
+    run_vm(skeleton, &rpc, |code| {
+        if code == &process_hash {
+            Some(43)
+        } else if code == &treasury {
+            None
+        } else {
+            Some(0)
+        }
+    });
+}
+
+#[ignore = "requires RISC-V guest and the vm feature; run make test"]
+#[test]
+fn vm_extra_cid_input_sharing_treasury_exits_38() {
+    let (skeleton, rpc, process_hash) = digest_fixture(None, true);
+    let treasury = treasury_lock().code_hash;
+    run_vm(skeleton, &rpc, |code| {
+        if code == &process_hash {
+            Some(38)
+        } else if code == &treasury {
             None
         } else {
             Some(0)
@@ -351,7 +424,9 @@ fn vm_inventory_burn_without_state_exits_43() {
     let inventory = packed_cid_script(&CidScript {
         code_hash: process_hash,
         hash_type: DATA1,
-        args: ProcessLockArgs::inventory([0xC1; 32], 1).encode().unwrap(),
+        args: ProcessLockArgs::inventory([0xC1; 32], 1, [0x99; 32])
+            .encode()
+            .unwrap(),
     });
     let skeleton = TransactionSkeleton {
         inputs: vec![input_cell(

@@ -8,3 +8,6 @@ cid-protocol.workspace = true
 cid-intention-filter.workspace = true
 serde.workspace = true
 serde_molecule.workspace = true
+
+[dev-dependencies]
+ckb-types.workspace = true

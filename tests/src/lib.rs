@@ -178,15 +178,16 @@ mod guest {
     use super::load_process_binary;
     use cid_intention_filter::{
         encode_filter_request, FilterCell, FilterRequest, FILTER_ACCEPTED,
-        FILTER_DEPOSIT_BELOW_MINIMUM,
+        FILTER_DEPOSIT_BELOW_MINIMUM, FILTER_MALFORMED_DIGEST,
     };
     use cid_process_executor::{
         intention_draft_cell, process_draft_cell, ExecutorError, MockHost, ProcessExecutor,
     };
     use cid_protocol::{CidArgs, Payload, Script as CidScript, TYPE_ID_CODE_HASH};
     use cid_spore_blindbox_policy::{
-        treasury_lock, BlindboxPayload, BoxOutPoint, ProcessLockArgs, MIN_DEPOSIT_CAPACITY,
-        SPORE_TESTNET_DEP_TX_HASH, SPORE_TYPE_CODE_HASH_TESTNET,
+        occupied_shannons, treasury_lock, BlindboxPayload, BoxOutPoint, ProcessLockArgs,
+        MAX_SPORE_DATA_LEN, MIN_DEPOSIT_CAPACITY, SPORE_TESTNET_DEP_TX_HASH,
+        SPORE_TYPE_CODE_HASH_TESTNET,
     };
     use ckb_types::packed::{
         Byte32, CellDep, CellInput, CellOutput, OutPoint, RawTransaction, Script, Transaction,
@@ -227,10 +228,11 @@ mod guest {
             .build()
     }
 
-    fn inventory_lock() -> Script {
-        let args = ProcessLockArgs::inventory(TEST_CID_CODE_HASH, TEST_CID_HASH_TYPE)
-            .encode()
-            .unwrap();
+    fn inventory_lock(state_type_hash: [u8; 32]) -> Script {
+        let args =
+            ProcessLockArgs::inventory(TEST_CID_CODE_HASH, TEST_CID_HASH_TYPE, state_type_hash)
+                .encode()
+                .unwrap();
         Script::new_builder()
             .code_hash(Byte32::from_slice(&PROCESS_CODE).unwrap())
             .hash_type(1u8.into())
@@ -333,10 +335,30 @@ mod guest {
     }
 
     fn seed_success(include_spore_dep: bool) -> (MockHost, Vec<u8>, [u8; 32]) {
+        let mut deps = Vec::new();
+        if include_spore_dep {
+            deps.push(spore_code_dep());
+        }
+        seed_custom(
+            valid_payload([0x44; 32]),
+            b"spore-demo".to_vec(),
+            200_0000_0000,
+            deps,
+            Vec::new(),
+        )
+    }
+
+    fn seed_custom(
+        payload: BlindboxPayload,
+        box_data: Vec<u8>,
+        box_capacity: u64,
+        deps: Vec<CellDep>,
+        extra: Vec<(OutPoint, CellOutput, Vec<u8>)>,
+    ) -> (MockHost, Vec<u8>, [u8; 32]) {
         let type_id = type_id_script(b"blindbox-state");
         let pth: [u8; 32] = type_id.calc_script_hash().unpack();
-        let box_hash = [0x44u8; 32];
-        let payload = valid_payload(box_hash);
+        let box_hash = payload.box_out_point.tx_hash;
+        let box_index = payload.box_out_point.index;
 
         let process_op = OutPoint::new_builder()
             .tx_hash(Byte32::from_slice(&[0x01; 32]).unwrap())
@@ -348,7 +370,7 @@ mod guest {
             .build();
         let box_op = OutPoint::new_builder()
             .tx_hash(Byte32::from_slice(&box_hash).unwrap())
-            .index(0u32.pack())
+            .index(box_index.pack())
             .build();
 
         let process_cell = process_draft_cell(
@@ -366,11 +388,10 @@ mod guest {
             vec![],
         );
         let box_output = CellOutput::new_builder()
-            .capacity(200_0000_0000u64.pack())
-            .lock(inventory_lock())
+            .capacity(box_capacity.pack())
+            .lock(inventory_lock(pth))
             .type_(Some(spore_type()).pack())
             .build();
-        let box_data = b"spore-demo".to_vec();
 
         let host = MockHost::new();
         host.insert_block_hash(0, [0xAB; 32]);
@@ -385,6 +406,9 @@ mod guest {
             intention_cell.data.clone(),
         );
         host.insert_cell(box_op, box_output, box_data);
+        for (op, output, data) in extra {
+            host.insert_cell(op, output, data);
+        }
 
         let cells = [intention_cell, process_cell];
         let inputs: Vec<CellInput> = cells
@@ -396,8 +420,8 @@ mod guest {
             })
             .collect();
         let mut raw = RawTransaction::new_builder().inputs(inputs.pack());
-        if include_spore_dep {
-            raw = raw.cell_deps(vec![spore_code_dep()].pack());
+        if !deps.is_empty() {
+            raw = raw.cell_deps(deps.pack());
         }
         let draft = Transaction::new_builder()
             .raw(raw.build())
@@ -600,7 +624,7 @@ mod guest {
         // 196 CKB, above this 160 CKB box, so assemble must refuse.
         let box_output = CellOutput::new_builder()
             .capacity(160_0000_0000u64.pack())
-            .lock(inventory_lock())
+            .lock(inventory_lock(pth))
             .type_(Some(spore_type()).pack())
             .build();
         let host = MockHost::new();
@@ -644,5 +668,191 @@ mod guest {
             }
             other => panic!("expected Incompatible, got {other:?}"),
         }
+    }
+
+    fn assert_code(err: ExecutorError, code: i8) {
+        match err {
+            ExecutorError::Incompatible(got) => {
+                assert_eq!(got, code, "expected exit {code}, got {got}")
+            }
+            other => panic!("expected Incompatible({code}), got {other:?}"),
+        }
+    }
+
+    fn intention_with_user(pth: [u8; 32], payload: BlindboxPayload, user: CidScript) -> Script {
+        let data = payload.encode().unwrap();
+        let args = CidArgs::new(pth, user, Payload { data }).encode().unwrap();
+        Script::new_builder()
+            .code_hash(Byte32::from_slice(&TEST_CID_CODE_HASH).unwrap())
+            .hash_type(TEST_CID_HASH_TYPE.into())
+            .args(args.pack())
+            .build()
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_assemble_max_spore_data_returns_a_digest() {
+        let exec = ProcessExecutor::new(require_bin());
+        let data = vec![0x5Au8; MAX_SPORE_DATA_LEN];
+        let capacity = occupied_shannons(1, Some(32), data.len());
+        let (host, draft, _) = seed_custom(
+            valid_payload([0x44; 32]),
+            data.clone(),
+            capacity,
+            Vec::new(),
+            Vec::new(),
+        );
+        let assembled = exec.assemble(&draft, host).expect("128 KiB spore");
+        assert_eq!(assembled.outputs_data[2], data);
+        assert!(assembled.outputs_data[0].is_empty());
+        assert!(assembled.outputs_data[1].is_empty());
+        let paid: u64 = assembled.outputs[1].capacity().unpack();
+        assert_eq!(paid, MIN_DEPOSIT_CAPACITY);
+        let spore_cap: u64 = assembled.outputs[2].capacity().unpack();
+        assert_eq!(spore_cap, capacity);
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_assemble_rejects_oversize_box_without_aborting() {
+        let exec = ProcessExecutor::new(require_bin());
+        for len in [MAX_SPORE_DATA_LEN + 1, 600 * 1024] {
+            let (host, draft, _) = seed_custom(
+                valid_payload([0x44; 32]),
+                vec![1u8; len],
+                200_0000_0000,
+                Vec::new(),
+                Vec::new(),
+            );
+            let err = exec.assemble(&draft, host).expect_err("oversize box");
+            assert_code(err, 44);
+        }
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_assemble_rejects_configured_cid_lock_beneficiary() {
+        let exec = ProcessExecutor::new(require_bin());
+        let payload = BlindboxPayload {
+            beneficiary: CidScript {
+                code_hash: TEST_CID_CODE_HASH,
+                hash_type: TEST_CID_HASH_TYPE,
+                args: vec![0x01],
+            },
+            box_out_point: BoxOutPoint {
+                tx_hash: [0x44; 32],
+                index: 0,
+            },
+        };
+        let (host, draft, _) = seed_custom(
+            payload,
+            b"spore-demo".to_vec(),
+            200_0000_0000,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_code(
+            exec.assemble(&draft, host).expect_err("cid beneficiary"),
+            32,
+        );
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_filter_rejects_data2_user_lock_and_accepts_data2_beneficiary() {
+        let exec = ProcessExecutor::new(require_bin());
+        let type_id = type_id_script(b"blindbox-state");
+        let pth: [u8; 32] = type_id.calc_script_hash().unpack();
+        let payload = valid_payload([0x44; 32]);
+        let bad_user = intention_with_user(
+            pth,
+            payload.clone(),
+            CidScript {
+                code_hash: [0x11; 32],
+                hash_type: 4,
+                args: vec![1],
+            },
+        );
+        let mut data2_beneficiary = payload.clone();
+        data2_beneficiary.beneficiary.hash_type = 4;
+        let ok_user = cid_intention_lock(pth, data2_beneficiary);
+        let req = encode_filter_request(&FilterRequest {
+            cells: vec![
+                FilterCell {
+                    out_point: vec![1],
+                    output: packed_intention_output(bad_user, MIN_DEPOSIT_CAPACITY),
+                    data: vec![],
+                },
+                FilterCell {
+                    out_point: vec![2],
+                    output: packed_intention_output(ok_user, MIN_DEPOSIT_CAPACITY),
+                    data: vec![],
+                },
+            ],
+        })
+        .unwrap();
+        assert_eq!(
+            exec.filter(&req).unwrap(),
+            vec![FILTER_MALFORMED_DIGEST, FILTER_ACCEPTED]
+        );
+    }
+
+    fn code_cell(tx_hash: [u8; 32], data: Vec<u8>) -> (OutPoint, CellOutput, Vec<u8>, CellDep) {
+        let op = OutPoint::new_builder()
+            .tx_hash(Byte32::from_slice(&tx_hash).unwrap())
+            .index(0u32.pack())
+            .build();
+        let output = CellOutput::new_builder()
+            .capacity(1000_0000_0000u64.pack())
+            .lock(process_lock(&[0x09]))
+            .build();
+        let dep = CellDep::new_builder()
+            .out_point(op.clone())
+            .dep_type(0u8.into())
+            .build();
+        (op, output, data, dep)
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_assemble_keeps_a_live_replacement_spore_dep() {
+        let exec = ProcessExecutor::new(require_bin());
+        let binary = std::fs::read(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("binaries/spore_testnet_0.2.2-beta.2"),
+        )
+        .expect("checked-in spore binary");
+        let (op, output, data, dep) = code_cell([0x77; 32], binary);
+        let (host, draft, _) = seed_custom(
+            valid_payload([0x44; 32]),
+            b"spore-demo".to_vec(),
+            200_0000_0000,
+            vec![dep],
+            vec![(op, output, data)],
+        );
+        let assembled = exec.assemble(&draft, host).expect("replacement dep");
+        assert_eq!(assembled.cell_deps.len(), 1);
+        let hash: [u8; 32] = assembled.cell_deps[0].out_point().tx_hash().unpack();
+        assert_eq!(hash, [0x77; 32]);
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_assemble_falls_back_to_pinned_spore_dep() {
+        let exec = ProcessExecutor::new(require_bin());
+        let (op, output, data, dep) = code_cell([0x66; 32], b"not-the-spore-binary".to_vec());
+        let (host, draft, _) = seed_custom(
+            valid_payload([0x44; 32]),
+            b"spore-demo".to_vec(),
+            200_0000_0000,
+            vec![dep],
+            vec![(op, output, data)],
+        );
+        let assembled = exec.assemble(&draft, host).expect("pinned fallback");
+        assert_eq!(assembled.cell_deps.len(), 2);
+        let first: [u8; 32] = assembled.cell_deps[0].out_point().tx_hash().unpack();
+        let second: [u8; 32] = assembled.cell_deps[1].out_point().tx_hash().unpack();
+        assert_eq!(first, [0x66; 32]);
+        assert_eq!(second, SPORE_TESTNET_DEP_TX_HASH);
     }
 }

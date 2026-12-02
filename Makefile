@@ -1,4 +1,7 @@
-TOP := $(CURDIR)
+# Derive TOP from this file, not from CURDIR. `make -C contracts/...`
+# includes this Makefile, and CURDIR is then the contract directory.
+_root_makefile := $(abspath $(lastword $(MAKEFILE_LIST)))
+TOP := $(patsubst %/,%,$(dir $(_root_makefile)))
 CLANG := $(shell $(TOP)/contracts/cid_spore_blindbox_process/scripts/find_clang)
 CUSTOM_RUSTFLAGS := -C debug-assertions=yes
 FULL_RUSTFLAGS := -C target-feature=+zba,+zbb,+zbc,+zbs -C passes=lower-atomic $(CUSTOM_RUSTFLAGS)

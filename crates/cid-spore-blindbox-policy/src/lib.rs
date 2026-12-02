@@ -9,8 +9,13 @@
 extern crate alloc;
 
 mod cobuild;
+mod txpack;
 pub use cobuild::{
     pack_bytes, pack_table, pack_transfer_spore_witness, WITNESS_LAYOUT_SIGHASH_ALL,
+};
+pub use txpack::{
+    digest_tx_molecule_len, pack_digest_transaction, DigestTx, MolDep, MolInput, MolOutput,
+    MolScript, PackFailure,
 };
 
 use alloc::vec::Vec;
@@ -29,12 +34,21 @@ pub const MIN_DEPOSIT_CAPACITY: u64 = 600_0000_0000;
 /// 与 testnet `min_fee_rate` 对齐的费率（shannons / kB）。
 pub const FEE_RATE: u64 = 1000;
 
-/// 库存 lock 的 instance salt。状态 cell 必须使用不同的 salt，避免并组。
+/// Suffix of an inventory lock salt. The salt is `state_type_hash[32] || INVENTORY_SALT`.
+/// A state cell must not use this layout, or it joins the inventory lock group.
 pub const INVENTORY_SALT: &[u8] = b"inv";
 
-/// v1 上限。cinnabar 默认动态堆约 516 KiB，assemble/verify 会短暂持有内容副本。
-/// 完整 500 KB Spore 内容不受这一版支持；预铸库存请把 data 控制在此长度以内。
+/// Inventory salt is one TYPE_ID script hash plus [`INVENTORY_SALT`].
+pub const INVENTORY_SALT_LEN: usize = 32 + 3;
+
+/// v1 content cap. Assemble writes the payload into the one transaction buffer,
+/// so a full 128 KiB Spore fits the guest's 516 KiB heap. Larger content is rejected
+/// before that buffer is allocated.
 pub const MAX_SPORE_DATA_LEN: usize = 128 * 1024;
+
+/// Largest code-dep cell whose data hash assemble will compare to the Spore type.
+/// Anything larger is not treated as a match, and the pinned outpoint is used instead.
+pub const MAX_CODE_DEP_DATA_LEN: usize = 256 * 1024;
 
 /// filter 在分子解码前拒绝过长的 CID lock args，避免单个 Intention 把整桶 filter 撑爆。
 pub const MAX_INTENTION_LOCK_ARGS_LEN: usize = 2048;
@@ -134,6 +148,28 @@ pub fn is_supported_script_hash_type(hash_type: u8) -> bool {
     matches!(hash_type, 0 | 1 | 2 | 4)
 }
 
+/// Hash types the pinned CID lock will pack into `user_lock`.
+/// `data2` (4) is valid on a Spore beneficiary and invalid on the CID user lock:
+/// the CID lock rejects it before either digest or TimeoutBurn can spend the cell.
+#[inline]
+pub fn is_cid_user_lock_hash_type(hash_type: u8) -> bool {
+    matches!(hash_type, 0..=2)
+}
+
+/// Reject a Spore beneficiary that is this Process binary, or the configured CID lock.
+///
+/// The CID comparison is the configured `(code_hash, hash_type)` pair. The same code
+/// hash under another hash type is not that lock. `data2` stays a valid beneficiary.
+pub fn spore_beneficiary_rejected(
+    beneficiary: &Script,
+    process_code_hash: &[u8; 32],
+    cid_code_hash: &[u8; 32],
+    cid_hash_type: u8,
+) -> bool {
+    &beneficiary.code_hash == process_code_hash
+        || (&beneficiary.code_hash == cid_code_hash && beneficiary.hash_type == cid_hash_type)
+}
+
 /// 官方 Spore type（testnet 或 mainnet data1）。
 #[inline]
 pub fn is_spore_type(code_hash: &[u8], hash_type: u8) -> bool {
@@ -170,12 +206,35 @@ impl ProcessLockArgs {
         }
     }
 
-    pub fn inventory(cid_code_hash: [u8; 32], cid_hash_type: u8) -> Self {
-        Self::new(cid_code_hash, cid_hash_type, INVENTORY_SALT.to_vec())
+    /// Inventory args bind this deployment to one state TYPE_ID script hash.
+    ///
+    /// `instance_salt` is `state_type_hash[32] || b"inv"`. Two states that share a
+    /// Process binary and a CID identity no longer share an inventory lock.
+    /// Cells created with the old 3-byte `inv` salt are not inventory.
+    pub fn inventory(
+        cid_code_hash: [u8; 32],
+        cid_hash_type: u8,
+        state_type_hash: [u8; 32],
+    ) -> Self {
+        let mut salt = Vec::with_capacity(INVENTORY_SALT_LEN);
+        salt.extend_from_slice(&state_type_hash);
+        salt.extend_from_slice(INVENTORY_SALT);
+        Self::new(cid_code_hash, cid_hash_type, salt)
     }
 
     pub fn is_inventory(&self) -> bool {
-        self.instance_salt.as_slice() == INVENTORY_SALT
+        self.instance_salt.len() == INVENTORY_SALT_LEN
+            && self.instance_salt[32..] == *INVENTORY_SALT
+    }
+
+    /// TYPE_ID script hash bound into an inventory salt.
+    pub fn inventory_state_type_hash(&self) -> Option<[u8; 32]> {
+        if !self.is_inventory() {
+            return None;
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&self.instance_salt[..32]);
+        Some(hash)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, ProcessLockArgsError> {
@@ -245,14 +304,16 @@ impl BlindboxPayload {
 pub fn classify_box_cell(
     lock: &Script,
     type_script: Option<TypeRef>,
-    data: &[u8],
+    data_len: usize,
     expected_inventory: &ProcessLockArgs,
 ) -> Result<(), BoxCellError> {
     let got = ProcessLockArgs::decode(&lock.args).map_err(|_| BoxCellError::LockArgs)?;
     // CID identity lives in args. The cell's lock.hash_type is the Process
     // code hash_type (normally `type` / 1) and is checked by assemble/verify
-    // against the Process binary.
+    // against the Process binary. The salt must be this state's inventory salt,
+    // not merely "some inventory" for the same CID deployment.
     if !got.is_inventory()
+        || got.instance_salt != expected_inventory.instance_salt
         || got.cid_code_hash != expected_inventory.cid_code_hash
         || got.cid_hash_type != expected_inventory.cid_hash_type
     {
@@ -265,10 +326,10 @@ pub fn classify_box_cell(
     if !is_spore_type(code_hash, hash_type) || type_args.len() != 32 {
         return Err(BoxCellError::NotSpore);
     }
-    if data.is_empty() {
+    if data_len == 0 {
         return Err(BoxCellError::EmptyData);
     }
-    if data.len() > MAX_SPORE_DATA_LEN {
+    if data_len > MAX_SPORE_DATA_LEN {
         return Err(BoxCellError::DataTooLarge);
     }
     Ok(())
@@ -299,6 +360,12 @@ pub fn classify_intention(
     let Ok(payload) = BlindboxPayload::decode(&cid.entry.payload.data) else {
         return FILTER_MALFORMED_DIGEST;
     };
+    // CID itself only spends user locks whose hash type is data, type, or data1.
+    // A data2 user lock can pass a beneficiary-only check and then be unspendable
+    // on every CID path, including TimeoutBurn. Reject it before anyone funds it.
+    if !is_cid_user_lock_hash_type(cid.entry.user_lock.hash_type) {
+        return FILTER_MALFORMED_DIGEST;
+    }
     if !is_supported_script_hash_type(payload.beneficiary.hash_type) {
         return FILTER_MALFORMED_DIGEST;
     }
@@ -517,19 +584,26 @@ mod tests {
     #[test]
     fn process_lock_args_inventory_and_roundtrip() {
         let state = ProcessLockArgs::new([0xC1; 32], 1, alloc::vec![0x01]);
-        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        let state_a = [0xABu8; 32];
+        let state_b = [0xCDu8; 32];
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1, state_a);
+        let other = ProcessLockArgs::inventory([0xC1; 32], 1, state_b);
         assert!(!state.is_inventory());
         assert!(inv.is_inventory());
+        assert_eq!(inv.inventory_state_type_hash(), Some(state_a));
+        assert_ne!(inv.instance_salt, other.instance_salt);
         assert_ne!(state.encode().unwrap(), inv.encode().unwrap());
-        assert_eq!(
-            ProcessLockArgs::decode(&inv.encode().unwrap()).unwrap(),
-            inv
-        );
+        let encoded = inv.encode().unwrap();
+        assert_eq!(ProcessLockArgs::decode(&encoded).unwrap(), inv);
+        // The old 3-byte salt is no longer an inventory lock.
+        let legacy = ProcessLockArgs::new([0xC1; 32], 1, b"inv".to_vec());
+        assert!(!legacy.is_inventory());
+        assert!(legacy.encode().is_ok());
     }
 
     #[test]
     fn classify_box_requires_inventory_and_spore() {
-        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1, [0xAB; 32]);
         let lock = Script {
             code_hash: [0xAA; 32],
             hash_type: 1,
@@ -540,7 +614,7 @@ mod tests {
             classify_box_cell(
                 &lock,
                 Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
-                &[1],
+                1,
                 &inv
             ),
             Ok(())
@@ -549,13 +623,13 @@ mod tests {
             classify_box_cell(
                 &lock,
                 Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[1])),
-                &[1],
+                1,
                 &inv
             ),
             Err(BoxCellError::NotSpore)
         );
         assert_eq!(
-            classify_box_cell(&lock, None, &[1], &inv),
+            classify_box_cell(&lock, None, 1, &inv),
             Err(BoxCellError::NotSpore)
         );
         let state_lock = Script {
@@ -569,8 +643,18 @@ mod tests {
             classify_box_cell(
                 &state_lock,
                 Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[0x51u8; 32])),
-                &[1],
+                1,
                 &inv
+            ),
+            Err(BoxCellError::NotInventory)
+        );
+        let other = ProcessLockArgs::inventory([0xC1; 32], 1, [0xCD; 32]);
+        assert_eq!(
+            classify_box_cell(
+                &lock,
+                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
+                1,
+                &other
             ),
             Err(BoxCellError::NotInventory)
         );
@@ -620,22 +704,108 @@ mod tests {
 
     #[test]
     fn oversized_box_data_is_rejected() {
-        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1, [0xAB; 32]);
         let lock = Script {
             code_hash: [0xAA; 32],
             hash_type: 1,
             args: inv.encode().unwrap(),
         };
-        let data = alloc::vec![1; MAX_SPORE_DATA_LEN + 1];
         assert_eq!(
             classify_box_cell(
                 &lock,
                 Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[0x51u8; 32])),
-                &data,
+                MAX_SPORE_DATA_LEN + 1,
                 &inv
             ),
             Err(BoxCellError::DataTooLarge)
         );
+    }
+
+    #[test]
+    fn data2_user_lock_is_malformed_and_data2_beneficiary_is_not() {
+        let mut accepted = payload();
+        accepted.beneficiary.hash_type = 4;
+        let user = Script {
+            hash_type: 1,
+            ..Script::default()
+        };
+        let args = CidArgs::new(
+            [0xA1; 32],
+            user,
+            Payload {
+                data: accepted.encode().unwrap(),
+            },
+        )
+        .encode()
+        .unwrap();
+        let lock = Script {
+            code_hash: [0xC1; 32],
+            hash_type: SCRIPT_HASH_TYPE_TYPE,
+            args,
+        };
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+            FILTER_ACCEPTED
+        );
+
+        let bad_user = Script {
+            hash_type: 4,
+            ..Script::default()
+        };
+        let plain = payload();
+        let args = CidArgs::new(
+            [0xA1; 32],
+            bad_user,
+            Payload {
+                data: plain.encode().unwrap(),
+            },
+        )
+        .encode()
+        .unwrap();
+        let lock = Script {
+            code_hash: [0xC1; 32],
+            hash_type: SCRIPT_HASH_TYPE_TYPE,
+            args,
+        };
+        assert_eq!(
+            classify_intention(&lock, MIN_DEPOSIT_CAPACITY, None, &[]),
+            FILTER_MALFORMED_DIGEST
+        );
+    }
+
+    #[test]
+    fn spore_beneficiary_rejects_process_and_configured_cid_lock() {
+        let process = [0xAAu8; 32];
+        let cid = [0xC1u8; 32];
+        let beneficiary = Script {
+            code_hash: [0xBE; 32],
+            hash_type: 4,
+            args: alloc::vec![1],
+        };
+        assert!(!spore_beneficiary_rejected(&beneficiary, &process, &cid, 1));
+        let same_code_other_type = Script {
+            code_hash: cid,
+            hash_type: 4,
+            args: alloc::vec![],
+        };
+        assert!(!spore_beneficiary_rejected(
+            &same_code_other_type,
+            &process,
+            &cid,
+            1
+        ));
+        let configured = Script {
+            code_hash: cid,
+            hash_type: 1,
+            args: alloc::vec![9],
+        };
+        assert!(spore_beneficiary_rejected(&configured, &process, &cid, 1));
+        let process_lock = Script {
+            code_hash: process,
+            hash_type: 2,
+            args: alloc::vec![],
+        };
+        assert!(spore_beneficiary_rejected(&process_lock, &process, &cid, 1));
     }
 
     #[test]

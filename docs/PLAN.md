@@ -119,7 +119,7 @@ CID 本身只做一件事：把用户的承诺（一笔纯 CKB，或标准 16 �
 | 容量 | 至少 occupied + 1 shannon；具体地板由本 Process 自己定，并在 filter / assemble / Verify 里用同一套规则执行 |
 | args 前缀 | 本 Process **状态** cell 的 TYPE_ID type script hash（`process_type_hash`） |
 | `CidEntry.version` | 0 |
-| `user_lock` | 付款人 / 退款目的地。后端退款构造支持的 User Lock `hash_type` 为 `data`、`type`、`data1`（`data2` 会被退款路径拒绝） |
+| `user_lock` | 付款人 / 退款目的地。CID lock 只接受 `hash_type` 为 `data`、`type`、`data1`。`data2` 在 digest 和 TimeoutBurn 上都花不掉，filter 直接给 reason 6。受益人 Script 仍可以是 `data2` |
 | `payload` | 见下，CID 不解释 |
 
 ### 5.2 payload（本 Process 解释的部分）
@@ -164,7 +164,7 @@ Testnet 上的脚本身份以 [spore-contract VERSIONS.md](https://github.com/sp
 
 不要用 always-success：谁都可以把库存提走。
 
-推荐：盲盒锁在 **本 Process 合约** 下，但使用与 Process **状态 cell 不同** 的 lock args（不同的 `instance_salt`）。这样：
+推荐：盲盒锁在 **本 Process 合约** 下，salt 为该状态 TYPE_ID 的 script hash（32 字节）再接 ASCII `inv`。这样每一份状态有自己的库存 lock，不能拿另一份状态把同一批货卖掉。状态 cell 自己的 salt 不能是这个 35 字节布局。这样：
 
 - 状态 cell 仍是自己的 1 入 1 出 lock 组，TYPE_ID 连续性保持清晰；
 - 每个（或每一组）库存盒子是另一个 Process lock 组；花费盒子时，这个组在输出侧不再出现 Process lock，看起来像「烧了库存 lock」，Verify 必须 **仅在** 同一笔交易里存在对应的状态 cell Transfer、且这些输入确实是本库存的 Spore、输出是同一 Spore ID 转到本 Intention 受益人时，才允许这种花费。
@@ -215,7 +215,7 @@ SSRI 方法名、filter 线格式、reason 编号是 Process 协议的一部分�
 | 保留 | 2、3 | 不要使用。后端会推迟整个桶 |
 | 不支持的资产 | 4 | 不是纯 CKB（第一版），或 CKB 却带了 data，或容量未超过 occupied |
 | 存款低于下限 | 5 | 纯 CKB 低于本 Process 自己的最低容量 |
-| 畸形 digest | 6 | payload 解不出受益人 + OutPoint，或 Script 的 hash_type 不是 CKB 认识的 0/1/2/4 |
+| 畸形 digest | 6 | payload 解不出受益人 + OutPoint，受益人 hash_type 不是 0/1/2/4，或 CID `user_lock` 的 hash_type 不是 0/1/2 |
 | 不支持的动作 | 7 | 第一版若没有第二种动作，可不使用；不要用它来表示「盒子已经花掉」，因为 filter 此时看不到链上活细胞 |
 
 **不要把「目标 OutPoint 已 spent」写成第一版的自动退款条件。** 原因见第 10 节。若以后要做，必须先确认后端给 filter 注入了活的 HostQuery，并且接受「凡是不 live 一律退」这种粗规则。
@@ -231,11 +231,11 @@ assemble 里 **可以** 使用 HostQuery（`find_cell_by_out_point` 等，见 SS
 3. 用 payload 里的 OutPoint 查询盲盒：必须仍活着；lock 必须是本 Process 的库存 lock；type / data 必须是合法 Spore（testnet 的 Spore `data1` 身份）；不要接受已经被换成别的东西的 cell。
 4. 若查询结果是「不存在 / 已不 live」，assemble **失败**。按现状，后端只会隔离告警，用户的付款继续锁着。
 5. 组出的交易形状（第一版）：
-   - inputs：Intention、Process 状态、该盲盒 Spore（以及本 Process 明确允许的、不需要签名的费用来源——第一版建议不要再加第三方资金输入）；
+   - inputs：恰好 Intention、Process 状态、该盲盒 Spore。不接受额外的 CID 退款输入或其它资金输入；verify 对状态组要求输入数等于 3（`UnexpectedInput` / 38）；
    - outputs：重建后的 Process 状态（同一 TYPE_ID、同一 lock，含同一 lock args）、受益人的 Spore（同一 type、同一 data、同一容量、lock 换成 payload 里的受益人）、付款到达约定金库 lock 的 CKB 输出；
    - 矿工费从 Process 状态容量扣除，不要去削 Spore 的容量（转移应保持 Spore 除 lock 以外的字段不变）；若手续费会把状态打到 occupied 以下，assemble 失败；
    - witnesses 与 inputs 等长。Intention 和状态用空 witness；库存输入是一条 `WitnessLayout::SighashAll`，里面只有一个 `TransferSpore`（spore_id、from=库存 lock、to=受益人 lock）。
-6. Spore 代码 cell 由 assemble 补进返回交易（已存在同一 outpoint 且 `dep_type=code` 则不重复）。daemon 静态 `[[cell_deps]]` 可选。不要依赖后端事后改交易。
+6. Spore 代码 cell：draft 里已有 `dep_type=code` 且其 data hash 等于 type code hash 时直接沿用（部署 outpoint 换过、旧 cell 已不在时不必再钉死 outpoint）。否则补上政策里钉住的 outpoint。`dep_group` 不算。daemon 静态 `[[cell_deps]]` 可选。不要依赖后端事后改交易。
 
 HostQuery 的目录里有找活细胞、找头、indexer `get_cells`，**没有**「查询某 OutPoint 是被哪笔交易花费、输出给了谁」的接口。因此 assemble 能判断盒子在不在，不能在 SSRI 里可靠区分「已经交给该受益人」还是「被别人拿走」。见第 10 节。
 
@@ -257,7 +257,8 @@ HostQuery 的目录里有找活细胞、找头、indexer `get_cells`，**没有*
 **库存 lock 那一组（盒子离开 Process lock）**
 
 - 仅当同一笔交易里存在上述合法的状态 Transfer 时才允许 Burn；
-- 输入必须是本库存 salt 下的 Spore；
+- 输入必须是绑定了本状态 TYPE_ID script hash 的库存 salt 下的 Spore；其它状态的库存不能被这笔 digest 花掉；
+- 整笔交易在状态组和库存组上都拒绝第 4 个输入（`UnexpectedInput` / 38）。单独烧掉库存、没有状态 cell 时仍是 `InventoryLock` / 43；
 - 输出必须把同一 Spore ID 交给本批 Intention 的受益人，而不是任意地址；
 - 禁止没有对应付款 Intention、却把库存提走的交易；
 - Create 允许：预铸交易要把新 Spore 锁进库存 lock。CKB 只在输入上执行 lock，纯输出不会跑到这一支；若脚本仍被调用且只有输出，也放行。这一步不要求 TYPE_ID，mint 规则由 Spore type 自己检查。Transfer（库存 lock 原样出现在输出）拒绝。

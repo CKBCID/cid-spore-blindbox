@@ -51,7 +51,7 @@ Process 状态 cell：
 - type = 内置 TYPE_ID
 - lock args 与官方后端约定一致：`cid_code_hash[32] || cid_hash_type[1] || instance_salt`
 
-库存 Spore **不要**锁在 CID lock 下。它们锁在同一个 Process 合约上，但 salt 固定为 `inv`（`INVENTORY_SALT`），和状态 cell 的 salt 分开，避免和状态 lock group 并到一起。
+库存 Spore **不要**锁在 CID lock 下。它们锁在同一个 Process 合约上，salt 为 `state_type_hash[32] || inv`（`ProcessLockArgs::inventory`）。状态 cell 不能使用这种 35 字节 salt，否则会并进库存 lock 组。旧的 3 字节 `inv` salt 不再是库存，已创建的库存需要按新 args 重铸。不同状态的 TYPE_ID 不能共用一批库存。
 
 这样 Process 在 digest 里可以自己花费库存，用户不必再签一次名。verify 只允许库存作为 Burn 被消耗，并且同一笔交易里必须有一次合法的状态 Transfer（TYPE_ID 连续、1→1 重建）。库存容量不计入交易费。
 
@@ -63,7 +63,7 @@ code_hash = 0x71 重复 32 字节，hash_type = 1，args = "treasury"
 
 正式收资金前，**必须改成你自己的金库 lock 并重新编译、部署 Process**。状态 cell 只出矿工费，货款不会并进状态容量。手续费按 `(molecule_len + 4) * FEE_RATE / 1000`，`FEE_RATE = 1000`。
 
-Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一笔交易里既转移又熔掉同一个 Spore。第一版库存 data 上限是 128 KiB（政策常量 `MAX_SPORE_DATA_LEN`）：合约默认堆约 516 KiB，装不下完整 500 KB 的 Spore 内容。请预铸较小的盒子。
+Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一笔交易里既转移又熔掉同一个 Spore。第一版库存 data 上限是 128 KiB（`MAX_SPORE_DATA_LEN`）。assemble 把内容直接写进最终交易缓冲，这个长度能放进约 516 KiB 的 guest 堆；更大的内容会在分配前被拒绝（`SporeTransferInvalid` / 44）。受益人不能是本 Process 的 code hash，也不能是状态 args 里配置的那把 CID lock（code hash 与 hash type 都相同）。同一 code hash 的其它 hash type，包括 `data2`，仍然可以当受益人。
 
 ## filter / assemble / verify
 
@@ -83,7 +83,7 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 | 1 | 请求本身坏了 | 记日志，Intention 继续留着，不退款 |
 | 4 | 和本 Process 无关等 | 可走 DigestIncompatible 自动退款 |
 | 5 | 低于最低存款 | 可走自动退款 |
-| 6 | payload 解不开 / 字段不合法 | 可走自动退款 |
+| 6 | payload 解不开 / 字段不合法，或 CID `user_lock` 的 hash type 不是 0/1/2 | 可走自动退款 |
 
 **没有 reason 7，也不会把「盒子已被花费」写成 4–7。** 一份形态正确、只是目标 OutPoint 已经不在的 Intention，filter 仍然给 0。这是第一版的明确决策：不为查活盒子去给 filter 加 HostQuery。lock args 超过 2048 字节会在解码前被判为 reason 6，避免单个超大 payload 把整桶 filter 撑爆。
 
@@ -93,10 +93,10 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 
 成功时交易形态是：
 
-- 输入：Intention + Process 状态 + 该库存 Spore
+- 输入：恰好 Intention + Process 状态 + 该库存 Spore。多出来的输入（包括另一笔 CID 退款）是 `UnexpectedInput` / 38，不会和货款输出并成矿工费。少一个输入并不是自动退款。
 - 输出：重建后的状态（扣掉手续费）+ 货款（Intention 的全部 CKB，无 type、data 为空）到金库 + Spore（只改 lock 为受益人）。第一版 verify 要求整笔交易恰好 3 个输出，避免两笔 digest 共用一笔货款。
 - witness：Intention 和状态为空；库存输入为官方 Spore 0.2.2 所需的 CoBuild `WitnessLayout::SighashAll`，里面带 `TransferSpore`（spore_id、from=库存 lock、to=受益人 lock）。没有这个 action，主网和测试网上的 Spore type 都会拒绝交易。
-- cell_deps 从 draft 拷贝，并且 **assemble 会补上 Spore 代码 cell**（按盒子的 code hash 选 testnet 或 mainnet，`dep_type=code`）。draft 里已经有同一个 outpoint 且 `dep_type=code` 时不重复插入。testnet 当前代码 cell 为 `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0（2026-11-25 重部署，code_hash 不变），mainnet 为 `0x96b198fb5ddbd1eed57ed667068f1f1e55d07907b4c0dbd38675a69ea1b69824` index 0。部署前再核对 [VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md)。
+- cell_deps 从 draft 拷贝。若 draft 里已有 `dep_type=code` 且 cell data 的 hash 等于盒子 type 的 code hash，assemble 保留它，不再追加已经不在的旧 outpoint。否则补上钉住的代码 cell。超过 256 KiB 或查不到的 dep 不算匹配。testnet 钉住的 cell 为 `0xe71e3d378ab589685cafb9ea7da6bd42c9b0b770016d32b727a1e4118ac8d680` index 0（2026-11-25 重部署，code_hash 不变），mainnet 为 `0x96b198fb5ddbd1eed57ed667068f1f1e55d07907b4c0dbd38675a69ea1b69824` index 0。部署前再核对 [VERSIONS.md](https://github.com/sporeprotocol/spore-contract/blob/master/docs/VERSIONS.md)。
 
 失败且盒子不在（exit `42` `BoxNotLive`；只有连 draft 输入都查不到时才会落到 `36` HostQueryFailed）时：**不会退款**。后端应把这笔 Intention 隔离。用户等到 `TIMEOUT_BLOCKS = 10800` 后，自己授权 `TimeoutBurn`，按原样取回 CKB。
 
@@ -114,7 +114,7 @@ Spore 转移只改 lock，type、data、capacity 保持不变。不要在同一�
 
 1. 按 CID v0.1.4 的方式部署本案例 Process 代码 cell（新的 code Type ID，不要覆盖已有 `cid_process_example`）。
 2. 创建一个 Process 状态 cell：lock 指向该 code Type ID，type 为 TYPE_ID，args 绑定你使用的 CID 部署。
-3. 把预铸的 Spore 转到库存 lock（同一 code，salt = `inv`）。
+3. 把预铸的 Spore 转到库存 lock（同一 code，salt = 该状态 TYPE_ID script hash 再接 `inv`）。
 4. 启动官方 daemon。testnet 可参考其后端仓库的 `examples/cid.testnet.toml`。官方示例配置里通常只有 xUDT，没有 Spore。assemble 会在漏配时自己补上 Spore 代码 cell；静态 `[[cell_deps]]` 里再写一份也可以，同一个 outpoint 不会插两次。
 5. 把状态身份和代码 Type ID 登记到本机 registry（默认需打开 `observe.api_bind`，一般为回环地址）：
 
