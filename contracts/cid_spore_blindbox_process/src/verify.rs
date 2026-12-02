@@ -56,7 +56,14 @@ fn verify_process() -> Result<Option<&'static str>> {
         match this_script_pattern(ScriptPlace::Lock)? {
             ScriptPattern::Create => verify_create(),
             ScriptPattern::Transfer => {
-                verify_lock_pair()?;
+                let (input_index, output_index) = verify_lock_pair()?;
+                match load_cell_capacity(2, Source::Output) {
+                    Ok(_) => {}
+                    Err(ckb_std::error::SysError::IndexOutOfBound) => {
+                        return verify_state_top_up(&args, input_index, output_index);
+                    }
+                    Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+                }
                 verify_state_fee_budget()?;
                 verify_digest_outputs()?;
                 Ok(None)
@@ -82,7 +89,7 @@ fn verify_create() -> Result<Option<&'static str>> {
     Ok(None)
 }
 
-fn verify_lock_pair() -> Result<Option<&'static str>> {
+fn verify_lock_pair() -> Result<(usize, usize)> {
     let input_indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
     let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;
     if input_indices.len() != 1 || output_indices.len() != 1 {
@@ -109,6 +116,59 @@ fn verify_lock_pair() -> Result<Option<&'static str>> {
     }
     require_output_covers_occupied(output_indices[0])?;
     forbid_type_id_on_non_process_outputs(&in_hash)?;
+    Ok((input_indices[0], output_indices[0]))
+}
+
+fn verify_state_top_up(
+    args: &ProcessLockArgs,
+    state_input: usize,
+    state_output: usize,
+) -> Result<Option<&'static str>> {
+    let funder_hash = args.top_up_funder().ok_or(ProcessError::TopUpInvalid)?;
+    // This branch admits one ordinary funding input and at most one change output.
+    if !matches!(
+        load_cell(2, Source::Input),
+        Err(ckb_std::error::SysError::IndexOutOfBound)
+    ) {
+        return Err(ProcessError::TopUpInvalid.into());
+    }
+    let funder_index = 1 - state_input;
+    let funder = load_cell(funder_index, Source::Input).map_err(|_| ProcessError::TopUpInvalid)?;
+    let lock = funder.lock();
+    let lock_hash: [u8; 32] = lock.calc_script_hash().unpack();
+    let code_hash: [u8; 32] = lock.code_hash().unpack();
+    if lock_hash != funder_hash
+        || args.matches_intention_lock(&code_hash, lock.hash_type().into())
+        || CidArgs::decode(&lock.args().raw_data()).is_ok()
+        || funder.type_().is_some()
+        || !load_cell_data(funder_index, Source::Input)
+            .map_err(|_| ProcessError::TopUpInvalid)?
+            .is_empty()
+    {
+        return Err(ProcessError::TopUpInvalid.into());
+    }
+    match load_cell(1 - state_output, Source::Output) {
+        Ok(change) => {
+            if change.lock() != lock
+                || change.type_().is_some()
+                || !load_cell_data(1 - state_output, Source::Output)
+                    .map_err(|_| ProcessError::TopUpInvalid)?
+                    .is_empty()
+            {
+                return Err(ProcessError::TopUpInvalid.into());
+            }
+            require_output_covers_occupied(1 - state_output)?;
+        }
+        Err(ckb_std::error::SysError::IndexOutOfBound) => {}
+        Err(_) => return Err(ProcessError::TopUpInvalid.into()),
+    }
+    let in_cap =
+        load_cell_capacity(state_input, Source::Input).map_err(|_| ProcessError::TopUpInvalid)?;
+    let out_cap =
+        load_cell_capacity(state_output, Source::Output).map_err(|_| ProcessError::TopUpInvalid)?;
+    if out_cap <= in_cap {
+        return Err(ProcessError::TopUpInvalid.into());
+    }
     Ok(None)
 }
 
@@ -193,7 +253,7 @@ fn sum_positive_state_debits(
                 }
             }
             Err(ckb_std::error::SysError::IndexOutOfBound) => break,
-            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+            Err(_) => return Err(ProcessError::ProcessPairInvalid),
         }
     }
     for i in 0.. {
@@ -211,7 +271,7 @@ fn sum_positive_state_debits(
                 }
             }
             Err(ckb_std::error::SysError::IndexOutOfBound) => break,
-            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+            Err(_) => return Err(ProcessError::ProcessPairInvalid),
         }
     }
     let mut aggregate = 0u64;
@@ -233,7 +293,7 @@ fn sum_capacity_all(source: Source) -> core::result::Result<u64, ProcessError> {
                     .ok_or(ProcessError::CapacityInsufficient)?;
             }
             Err(ckb_std::error::SysError::IndexOutOfBound) => break,
-            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+            Err(_) => return Err(ProcessError::ProcessPairInvalid),
         }
     }
     Ok(sum)
@@ -294,7 +354,7 @@ fn load_digest_intention(
         let lock = match load_cell_lock(i, Source::Input) {
             Ok(lock) => lock,
             Err(ckb_std::error::SysError::IndexOutOfBound) => break,
-            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
+            Err(_) => return Err(ProcessError::ProcessPairInvalid),
         };
         let args = lock.args().raw_data();
         if args.len() <= PROCESS_TYPE_HASH_LEN {
@@ -377,37 +437,10 @@ fn count_peer_states() -> Result<usize> {
     Ok(n)
 }
 
-fn count_inventory_inputs(expected: &ProcessLockArgs, process_script: &Script) -> Result<usize> {
-    let mut n = 0usize;
-    for i in 0.. {
-        let lock = match load_cell_lock(i, Source::Input) {
-            Ok(lock) => lock,
-            Err(ckb_std::error::SysError::IndexOutOfBound) => break,
-            Err(_) => return Err(ProcessError::ProcessPairInvalid.into()),
-        };
-        if lock.code_hash() != process_script.code_hash()
-            || lock.hash_type() != process_script.hash_type()
-        {
-            continue;
-        }
-        let Ok(args) = ProcessLockArgs::decode(&lock.args().raw_data()) else {
-            continue;
-        };
-        if args.is_inventory()
-            && args.cid_code_hash == expected.cid_code_hash
-            && args.cid_hash_type == expected.cid_hash_type
-        {
-            n = n.checked_add(1).ok_or(ProcessError::InventoryLock)?;
-        }
-    }
-    Ok(n)
-}
-
 fn verify_digest_outputs() -> Result<Option<&'static str>> {
     let expected_cid = our_process_lock_args()?;
     let (_intent_idx, _cid, payload, intention_cap) = load_digest_intention()?;
-    let inventory =
-        ProcessLockArgs::inventory(expected_cid.cid_code_hash, expected_cid.cid_hash_type);
+    let state_type_hash = our_process_type_id()?;
     let process_script = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
     let process_code: [u8; 32] = process_script.code_hash().unpack();
     if payload.beneficiary.code_hash == process_code {
@@ -461,17 +494,18 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
     if count_peer_states()? != 1 {
         return Err(ProcessError::ProcessPairInvalid.into());
     }
-    if count_inventory_inputs(&inventory, &process_script)? != 1 {
-        return Err(ProcessError::InventoryLock.into());
-    }
     let box_type_key = type_key(&box_type);
-    classify_box_cell(
+    let terms = classify_box_cell(
         &packed_to_script(&box_lock),
         box_type_key.as_ref().map(type_ref),
         &box_data,
-        &inventory,
+        &expected_cid,
+        &state_type_hash,
     )
     .map_err(|_| ProcessError::InventoryLock)?;
+    if !terms.accepts_payment(intention_cap, box_cap) {
+        return Err(ProcessError::PaymentMismatch.into());
+    }
 
     let mut payment_ok = false;
     let mut spore_ok = false;
@@ -538,14 +572,17 @@ fn verify_digest_outputs() -> Result<Option<&'static str>> {
 fn verify_inventory_burn() -> Result<Option<&'static str>> {
     let input_indices = this_script_indices(Source::Input, ScriptPlace::Lock)?;
     let output_indices = this_script_indices(Source::Output, ScriptPlace::Lock)?;
-    // All inventory cells share the same lock (salt = inv). More than one input
-    // would let a single digest release or melt extra boxes.
+    // Boxes with identical listing terms share a lock group. Each group may
+    // consume only the one OutPoint committed in the Intention.
     if input_indices.len() != 1 || !output_indices.is_empty() {
         return Err(ProcessError::InventoryLock.into());
     }
 
     let ours = load_script().map_err(|_| ProcessError::ProcessPairInvalid)?;
     let inv_args = our_process_lock_args()?;
+    let terms = inv_args
+        .inventory_terms()
+        .ok_or(ProcessError::InventoryLock)?;
     let this_op = load_input_out_point(input_indices[0], Source::Input)
         .map_err(|_| ProcessError::ProcessPairInvalid)?;
     let this_hash: [u8; 32] = this_op.tx_hash().unpack();
@@ -582,6 +619,9 @@ fn verify_inventory_burn() -> Result<Option<&'static str>> {
             continue;
         }
         let hash: [u8; 32] = typ.calc_script_hash().unpack();
+        if hash != terms.state_type_hash {
+            continue;
+        }
         let mut state_out = false;
         for j in 0.. {
             let out_lock = match load_cell_lock(j, Source::Output) {

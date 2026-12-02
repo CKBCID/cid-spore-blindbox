@@ -6,7 +6,7 @@ mod host;
 mod ssri;
 mod verify;
 
-use ckb_cinnabar_verifier::{cinnabar_main, define_errors, CUSTOM_ERROR_START, TREE_ROOT};
+use ckb_cinnabar_verifier::{define_errors, CUSTOM_ERROR_START};
 
 const ERROR_PROCESS_PAIR_INVALID: i8 = 30;
 const ERROR_BATCH_COUNT_INVALID: i8 = 31;
@@ -23,6 +23,7 @@ const ERROR_PROCESS_LOCK_ARGS_INVALID: i8 = 41;
 const ERROR_BOX_NOT_LIVE: i8 = 42;
 const ERROR_INVENTORY_LOCK: i8 = 43;
 const ERROR_SPORE_TRANSFER_INVALID: i8 = 44;
+const ERROR_TOP_UP_INVALID: i8 = 45;
 
 define_errors!(ProcessError, {
     ReadFailed = CUSTOM_ERROR_START, // 20
@@ -42,17 +43,36 @@ define_errors!(ProcessError, {
     BoxNotLive = ERROR_BOX_NOT_LIVE,
     InventoryLock = ERROR_INVENTORY_LOCK,
     SporeTransferInvalid = ERROR_SPORE_TRANSFER_INVALID,
+    TopUpInvalid = ERROR_TOP_UP_INVALID,
 });
 
 #[derive(Default)]
 struct Context;
 
-cinnabar_main!(
-    Context,
-    (TREE_ROOT, verify::Root),
-    SSRI {
-        "Process.batch" => ssri::batch_handler,
-        "Process.filter" => ssri::filter_handler,
-        "Process.assemble" => ssri::assemble_handler,
-    },
-);
+mod guest_entry {
+    use crate::{ssri, verify, Context};
+    use ckb_cinnabar_verifier::{cinnabar_main, TREE_ROOT};
+
+    // The packed Molecule output data, raw transaction and SSRI response each
+    // need a buffer larger than the Spore payload during assembly.
+    macro_rules! process_alloc {
+        () => {
+            ::ckb_std::default_alloc!({ 4 * 1024 }, { 2 * 1024 * 1024 }, 64);
+        };
+    }
+
+    mod ckb_std {
+        pub(super) use ::ckb_std::{entry, env, high_level, syscalls};
+        pub(super) use process_alloc as default_alloc;
+    }
+
+    cinnabar_main!(
+        Context,
+        (TREE_ROOT, verify::Root),
+        SSRI {
+            "Process.batch" => ssri::batch_handler,
+            "Process.filter" => ssri::filter_handler,
+            "Process.assemble" => ssri::assemble_handler,
+        },
+    );
+}

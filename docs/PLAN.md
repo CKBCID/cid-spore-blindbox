@@ -1,17 +1,19 @@
 # CID 官方案例：Spore 盲盒（实现方案）
 
+> 本文记录初版设计。当前库存参数、最低成交价、状态补资交易和部署要求见 [README](../README.md#process-怎么锁库存怎么收货款)。
+>
 > 视角：一名独立 Dapp 开发者，站在 CID 框架协议之上做自己的应用。
 > 不改 CID lock，不改官方 keyless 后端的协议行为，只写自己的 Process、Intention 构造和 Dapp。
 > 本文是案例文档的骨架，不是合约或前端代码，也不包含部署步骤里的私钥或链上操作指令。
 >
 > 核实基线（只读，截至 2026-12-01）：
 > - 合约仓库 `ashuralyk/ckb-common-intention-dispatcher` 的 `main` 为 `b2d01e0`（testnet 合约 pin / v0.1.4）。未合并的 [PR #20](https://github.com/ashuralyk/ckb-common-intention-dispatcher/pull/20) **不算已上线**，下文不以它的 CLI 改动为准。
-> - 后端仓库 `ashuralyk/ckb-cid-backend-server` 的 `main` 为 `c13d0de`。[PR #16](https://github.com/ashuralyk/ckb-cid-backend-server/pull/16) 已于 2026-11-23 合并进 `main`，内容是退款构造失败时的诊断限频与重试测试，**不改变**「只有 filter reason 4–7 才能自动退款、assemble 失败只隔离告警」这条规则。写案例时不要把「未合并的 #16」当成前提；它现在已经在后端 main 上，但案例不依赖它的新增日志行为。
+> - 后端仓库 `ashuralyk/ckb-cid-backend-server` 的 `main` 为 `c13d0de`。[PR #16](https://github.com/ashuralyk/ckb-cid-backend-server/pull/16) 已于 2026-11-23 合并进 `main`，内容是退款构造失败时的诊断限频与重试测试，**不改变**「只有 filter reason 4–7 才能自动退款、常规 assemble 失败会记日志并可重试」这条规则。写案例时不要把「未合并的 #16」当成前提；它现在已经在后端 main 上，但案例不依赖它的新增日志行为。
 > - Spore 规则以 [docs.spore.pro](https://docs.spore.pro) 与 [Nervos Spore 文档](https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol) 为准。
 
 ## 已定决策（2026-12-01，Lucas）
 
-- 盒子已经不 live 时，第一版**不自动退款**。`Process.assemble` 失败只把这笔 Intention 隔离并告警，用户等到 `TIMEOUT_BLOCKS = 10800` 后走 TimeoutBurn 自己授权取回。不为「不 live」接 filter reason 4–7，也不为此给 `Process.filter` 加 HostQuery。
+- 盒子已经不 live 时，第一版**不自动退款**。`Process.assemble` 失败会记日志并可重试。未花费的 Intention 继续锁定，用户等到 `TIMEOUT_BLOCKS = 10800` 后走 TimeoutBurn 自己授权取回。不为「不 live」接 filter reason 4–7，也不为此给 `Process.filter` 加 HostQuery。
 - 货款打到本 Process 政策里写死的金库 lock。状态 cell 只出矿工费，不把货款并进状态容量。
 - 第一版是指定 OutPoint 的定点开箱，不是随机盲抽。
 
@@ -71,7 +73,7 @@ CID 本身只做一件事：把用户的承诺（一笔纯 CKB，或标准 16 �
 - 按配置的 CID code Type ID 扫描活着的 Intention，用 `cid-intention-filter` 做路由（所有权只由 Sequencer 判断），再按 Process 分桶。
 - 调用该 Process 代码 cell 里的 ELF：`Process.filter` → `Process.batch` → `Process.assemble`。提交 assemble 返回的完整 molecule 交易，**不改结构、不补 witness、不签名**。
 - 只有 filter reason **4–7** 才会走自动退款（打到 User Lock）。reason 0 进入组批；reason 1 只记录日志，cell 继续活着；保留码 2、3、未知码、响应畸形或条数对不上，会推迟整个 Process 桶。缺少 `Process.filter` 同样推迟。
-- assemble 失败：一般是换一个合法子集再试，被排除的 Intention 仍活着，只隔离告警。**不会因为 assemble 失败就自动退款。** 对已审计的 v0.1.4 示例 ELF，exit 37（手续费把头寸打穿）会暂停该 state 的组批；这个暂停是示例 ELF 的特例，自定义 Process 不会自动享受同一条「exit 37 停摆」规则。exit 41（Process lock args 无效）会隔离该 state/code 对，并暂停它的自动退款。
+- assemble 失败：一般是换一个合法子集再试，被排除的 Intention 仍活着，后端记录组装失败并可重试。**不会因为 assemble 失败就自动退款。** 对已审计的 v0.1.4 示例 ELF，exit 37（手续费把头寸打穿）会暂停该 state 的组批；这个暂停是示例 ELF 的特例，自定义 Process 不会自动享受同一条「exit 37 停摆」规则。exit 41（Process lock args 无效）会隔离该 state/code 对，并暂停它的自动退款。
 - 后端允许 Process 在返回的交易里**额外加入**草稿里没有的输入（例如盲盒 cell），但这些输入必须当时是活的，且不能是未被选中的 Intention，也不能是绑定到本次 CID 部署的另一个 Process 状态 cell。示例 Process 自己会拒绝额外资金输入（exit 38）；这是示例的规则，不是后端禁令。
 - 登记接口是 `POST/PUT /v1/processes`（以及 GET/DELETE）。无鉴权，默认绑在 loopback（例如 `127.0.0.1:9101`）。登记体需要 Process **状态** cell 的 TYPE_ID args（以及可选的完整 type-script hash）和 Process **代码** cell 的 Type ID。
 - 确认深度默认 24 个块。在此之前，被占用的 Process 状态不会再开下一笔。无磁盘业务状态，重启等于重新扫描。
@@ -229,7 +231,7 @@ assemble 里 **可以** 使用 HostQuery（`find_cell_by_out_point` 等，见 SS
 1. 草稿恰好是 1 个 Intention + 1 个本状态 cell（第一版 batch=1），Intention 的 `process_type_hash` 等于本状态 TYPE_ID，Intention lock 与状态 lock args 里嵌入的 CID 身份一致。
 2. 再次做与 filter 相同的业务分类；不一致就失败（这类失败不会自动退款）。
 3. 用 payload 里的 OutPoint 查询盲盒：必须仍活着；lock 必须是本 Process 的库存 lock；type / data 必须是合法 Spore（testnet 的 Spore `data1` 身份）；不要接受已经被换成别的东西的 cell。
-4. 若查询结果是「不存在 / 已不 live」，assemble **失败**。按现状，后端只会隔离告警，用户的付款继续锁着。
+4. 若查询结果是「不存在 / 已不 live」，assemble **失败**。按现状，后端记录组装失败并可重试，用户的付款继续锁着。
 5. 组出的交易形状（第一版）：
    - inputs：Intention、Process 状态、该盲盒 Spore（以及本 Process 明确允许的、不需要签名的费用来源——第一版建议不要再加第三方资金输入）；
    - outputs：重建后的 Process 状态（同一 TYPE_ID、同一 lock，含同一 lock args）、受益人的 Spore（同一 type、同一 data、同一容量、lock 换成 payload 里的受益人）、付款到达约定金库 lock 的 CKB 输出；
@@ -291,13 +293,13 @@ HostQuery 的目录里有找活细胞、找头、indexer `get_cells`，**没有*
 | 打开成功 | digest_ok：同一笔交易里付款被收下，Spore 转到受益人，状态重建 |
 | filter 给出 4–7 | 后端在快照校验通过后，组 DigestIncompatible 退款，打到 `user_lock`。这是唯一的自动退款授权 |
 | filter 给出 1，或请求过大被跳过 | 记日志，Intention 继续活着 |
-| assemble 失败（包括目标 OutPoint 已经不 live、库存 lock 不对、Spore 形态不对、头寸不够付手续费） | 隔离告警，Intention **继续锁在 CID 下**，不会自动退 |
+| assemble 失败（包括目标 OutPoint 已经不 live、库存 lock 不对、Spore 形态不对、头寸不够付手续费） | 记录失败并可重试，Intention **继续锁在 CID 下**，不会自动退 |
 | 有人用错误资产创建了 Intention | CID 花费时 29，自动退款也过不了 CID 校验；只能等用户侧能走的路径，或视为创建失败 |
 | 一直没被成功消化，也没有 4–7 | 用户等到 10800 块，自己用 User Lock 做 TimeoutBurn，精确取回 |
 
 ### 10.1 「盒子已 spent」要不要判成可退款 reason
 
-**第一版建议：不要。** 只在 assemble 失败时隔离，并在 Dapp 里明白告诉用户：要么等超时自己取回，要么（若运营方愿意）在链下协助解释，但不能绕过上述规则立刻退。
+**第一版建议：不要。** assemble 失败时记录日志并可重试。Dapp 应告诉用户：要么等超时自己取回，要么（若运营方愿意）在链下协助解释，但不能绕过上述规则立刻退。
 
 理由：
 
@@ -317,7 +319,7 @@ Dapp 在用户签字创建 Intention **之前**，应先查目标 OutPoint 是�
 - 若 Intention 还活着，说明这笔付款还没被 CID 消化。此时盒子却已经不在，无论是被另一笔 Intention 抢走，还是被运营方在链下提前转走，对这笔还锁着的付款而言，更干净的经济结果往往是退款。所谓「不应再退、也不应再付」，更像是「不要再转移一次 Spore」——这在盒子已不 live 时自然做不到——而不是「让这笔未消耗的付款继续锁到超时」。
 - 若同一个受益人用两笔 Intention 指定同一个 OutPoint：第一笔成功后，第二笔会在 assemble 时因盒子不 live 而失败；第一版第二笔会一直等到 TimeoutBurn。若 Lucas 选择「不 live 就自动退」，第二笔可以走 4–7，这通常也是想要的。
 
-因此第一版文档应诚实写：协议侧只保证「成功则同笔交割，失败则隔离或超时自取」；「已交付 vs 该退」的精细区分留给下一版，并且那一版要么接受「不 live 一律退」的粗规则，要么增加能查花费历史的宿主机能力（那会动到执行器 / 后端，不再是纯 Dapp Process 能独立完成的）。
+因此第一版文档应诚实写：协议侧只保证「成功则同笔交割，失败则保留付款，达到超时后可自取」；「已交付 vs 该退」的精细区分留给下一版，并且那一版要么接受「不 live 一律退」的粗规则，要么增加能查花费历史的宿主机能力（那会动到执行器 / 后端，不再是纯 Dapp Process 能独立完成的）。
 
 ---
 
@@ -330,7 +332,7 @@ Dapp 在用户签字创建 Intention **之前**，应先查目标 OutPoint 是�
 3. 本地启动官方 daemon，loopback 登记本 Process。静态 `[[cell_deps]]` 可以加上 Spore 代码 cell；漏配时 assemble 会补上当前部署的 outpoint。
 4. 用自备工具创建一笔纯 CKB Intention：payload 为受益人 + 仍活着的盒子 OutPoint，User Lock 为付款人。
 5. 等后端提交 digest。预期：同一笔交易里盒子转到受益人，付款到金库，状态重建。用浏览器或节点核对三个输出，而不是只看后端日志。
-6. 再对**同一个已经花掉的 OutPoint** 创建第二笔 Intention。预期：filter 若只看 payload 形态仍可能接受；assemble 失败；Intention 继续活着；**不应**出现自动退款。Dapp 要能把「已隔离、需等待超时或停止再付」显示出来。
+6. 再对**同一个已经花掉的 OutPoint** 创建第二笔 Intention。预期：filter 若只看 payload 形态仍可能接受；assemble 失败；Intention 继续活着；**不应**出现自动退款。Dapp 要能把「盒子已不可用，等待超时取回」显示出来。
 7. （可选，不必在第一次演示里做完）等到或在测试链上构造满 10800 块的条件，演示 TimeoutBurn 由用户自己取回。不要在教程里把这一步写成「Dapp 一键退款」。
 
 切片过程中不要改 CID lock，不要用官方示例 Process 去消化这些带 OutPoint payload 的 Intention。
@@ -359,9 +361,9 @@ Dapp 在用户签字创建 Intention **之前**，应先查目标 OutPoint 是�
 
 其余选择本文已给出第一版默认值，开发时按默认走即可。这两点会改变退款故事和资金流，需要 Lucas 拍板。
 
-### 分歧 A：已决定。盒子已经不 live 时，第一版不自动退款。assemble 失败只隔离，用户走 TimeoutBurn。
+### 分歧 A：已决定。盒子已经不 live 时，第一版不自动退款。assemble 失败可重试，用户走 TimeoutBurn。
 
-- **建议（默认）：不要。** filter 不因 spent 给出 4–7；assemble 失败只隔离；用户等 TimeoutBurn，或以后再升级规则。官方案例应把这个限制写在显眼处，避免读者以为「打不开就会立刻退钱」。
+- **建议（默认）：不要。** filter 不因 spent 给出 4–7；assemble 失败可重试。用户等 TimeoutBurn，或以后再升级规则。官方案例应把这个限制写在显眼处，避免读者以为「打不开就会立刻退钱」。
 - 备选：把「目标 OutPoint 不 live」一律视为可退款（例如 reason 7）。这需要先确认并实现「filter 也能用 HostQuery」——今天的执行器和后端 **还没有** 这条接线，那就不只是写一个自定义 Process，而要动官方执行器 / 后端。即便接上，也只能做「不 live 就退」，不能链上区分「已交给该受益人」。
 
 ### 分歧 B：用户的 CKB 付款收到哪里？

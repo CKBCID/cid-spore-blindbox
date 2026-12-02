@@ -29,15 +29,22 @@ pub const MIN_DEPOSIT_CAPACITY: u64 = 600_0000_0000;
 /// 与 testnet `min_fee_rate` 对齐的费率（shannons / kB）。
 pub const FEE_RATE: u64 = 1000;
 
-/// 库存 lock 的 instance salt。状态 cell 必须使用不同的 salt，避免并组。
+/// 库存 salt 前缀，后接状态 TYPE_ID script hash 和最低成交价。
 pub const INVENTORY_SALT: &[u8] = b"inv";
+/// 可补资状态的 salt 前缀，后接出资人的 lock script hash。
+pub const TOP_UP_SALT: &[u8] = b"topup";
 
-/// v1 上限。cinnabar 默认动态堆约 516 KiB，assemble/verify 会短暂持有内容副本。
-/// 完整 500 KB Spore 内容不受这一版支持；预铸库存请把 data 控制在此长度以内。
+/// 支持的 Spore cell data 总长度，含 Molecule 头和字段。
 pub const MAX_SPORE_DATA_LEN: usize = 128 * 1024;
 
 /// filter 在分子解码前拒绝过长的 CID lock args，避免单个 Intention 把整桶 filter 撑爆。
 pub const MAX_INTENTION_LOCK_ARGS_LEN: usize = 2048;
+
+/// Published testnet CID v0.1.4 executable data hash, from the pinned deployment manifest.
+pub const CID_V0_1_4_DATA_HASH: [u8; 32] = [
+    0x81, 0x6d, 0x27, 0x9f, 0x64, 0xd0, 0x05, 0x33, 0xc6, 0x1a, 0x5c, 0x85, 0x1e, 0xd5, 0xce, 0x5c,
+    0x62, 0x85, 0xc5, 0xdc, 0xc8, 0xb3, 0x25, 0x35, 0x05, 0x43, 0x2d, 0x05, 0xaa, 0x11, 0xe2, 0xa4,
+];
 
 /// Testnet Spore type 脚本 data hash（`hash_type = data1`）。
 /// 部署前请再对一次 <https://docs.nervos.org/docs/ecosystem-scripts/spore-protocol>。
@@ -131,7 +138,24 @@ pub fn fee_from_tx_molecule_len(molecule_len: u64) -> u64 {
 
 #[inline]
 pub fn is_supported_script_hash_type(hash_type: u8) -> bool {
-    matches!(hash_type, 0 | 1 | 2 | 4)
+    hash_type == cid_protocol::SCRIPT_HASH_TYPE_TYPE || is_data_hash_type(hash_type)
+}
+
+fn is_data_hash_type(hash_type: u8) -> bool {
+    matches!(
+        hash_type,
+        0 | cid_protocol::SCRIPT_HASH_TYPE_DATA1 | cid_protocol::SCRIPT_HASH_TYPE_DATA2
+    )
+}
+
+fn is_cid_beneficiary(beneficiary: &Script, intention_lock: &Script) -> bool {
+    let beneficiary_uses_data_hash = is_data_hash_type(beneficiary.hash_type);
+    if beneficiary_uses_data_hash && beneficiary.code_hash == CID_V0_1_4_DATA_HASH {
+        return true;
+    }
+    beneficiary.code_hash == intention_lock.code_hash
+        && (beneficiary.hash_type == intention_lock.hash_type
+            || (beneficiary_uses_data_hash && is_data_hash_type(intention_lock.hash_type)))
 }
 
 /// 官方 Spore type（testnet 或 mainnet data1）。
@@ -159,6 +183,19 @@ pub enum ProcessLockArgsError {
     TooShort,
     UnsupportedHashType,
     LooksLikeCidIntention,
+    InvalidInventorySalt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InventoryTerms {
+    pub state_type_hash: [u8; 32],
+    pub minimum_price: u64,
+}
+
+impl InventoryTerms {
+    pub fn accepts_payment(self, payment: u64, box_capacity: u64) -> bool {
+        payment >= self.minimum_price.max(box_capacity)
+    }
 }
 
 impl ProcessLockArgs {
@@ -170,17 +207,42 @@ impl ProcessLockArgs {
         }
     }
 
-    pub fn inventory(cid_code_hash: [u8; 32], cid_hash_type: u8) -> Self {
-        Self::new(cid_code_hash, cid_hash_type, INVENTORY_SALT.to_vec())
+    pub fn inventory(
+        cid_code_hash: [u8; 32],
+        cid_hash_type: u8,
+        state_type_hash: [u8; 32],
+        minimum_price: u64,
+    ) -> Self {
+        let mut salt = INVENTORY_SALT.to_vec();
+        salt.extend_from_slice(&state_type_hash);
+        salt.extend_from_slice(&minimum_price.to_le_bytes());
+        Self::new(cid_code_hash, cid_hash_type, salt)
     }
 
     pub fn is_inventory(&self) -> bool {
-        self.instance_salt.as_slice() == INVENTORY_SALT
+        self.instance_salt.starts_with(INVENTORY_SALT)
+    }
+
+    pub fn inventory_terms(&self) -> Option<InventoryTerms> {
+        let terms = self.instance_salt.strip_prefix(INVENTORY_SALT)?;
+        let (state_type_hash, price) = terms.split_at_checked(32)?;
+        Some(InventoryTerms {
+            state_type_hash: state_type_hash.try_into().ok()?,
+            minimum_price: u64::from_le_bytes(price.try_into().ok()?),
+        })
+    }
+
+    pub fn top_up_funder(&self) -> Option<[u8; 32]> {
+        let salt = self.instance_salt.strip_prefix(TOP_UP_SALT)?;
+        salt.get(..32)?.try_into().ok()
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, ProcessLockArgsError> {
         if !is_supported_script_hash_type(self.cid_hash_type) {
             return Err(ProcessLockArgsError::UnsupportedHashType);
+        }
+        if self.is_inventory() && self.inventory_terms().is_none() {
+            return Err(ProcessLockArgsError::InvalidInventorySalt);
         }
         let mut out = Vec::with_capacity(PROCESS_LOCK_ARGS_MIN_LEN + self.instance_salt.len());
         out.extend_from_slice(&self.cid_code_hash);
@@ -205,11 +267,15 @@ impl ProcessLockArgs {
         if !is_supported_script_hash_type(cid_hash_type) {
             return Err(ProcessLockArgsError::UnsupportedHashType);
         }
-        Ok(Self {
+        let args = Self::new(
             cid_code_hash,
             cid_hash_type,
-            instance_salt: bytes[PROCESS_LOCK_ARGS_MIN_LEN..].to_vec(),
-        })
+            bytes[PROCESS_LOCK_ARGS_MIN_LEN..].to_vec(),
+        );
+        if args.is_inventory() && args.inventory_terms().is_none() {
+            return Err(ProcessLockArgsError::InvalidInventorySalt);
+        }
+        Ok(args)
     }
 
     #[inline]
@@ -246,15 +312,17 @@ pub fn classify_box_cell(
     lock: &Script,
     type_script: Option<TypeRef>,
     data: &[u8],
-    expected_inventory: &ProcessLockArgs,
-) -> Result<(), BoxCellError> {
+    state_args: &ProcessLockArgs,
+    state_type_hash: &[u8; 32],
+) -> Result<InventoryTerms, BoxCellError> {
     let got = ProcessLockArgs::decode(&lock.args).map_err(|_| BoxCellError::LockArgs)?;
+    let terms = got.inventory_terms().ok_or(BoxCellError::NotInventory)?;
     // CID identity lives in args. The cell's lock.hash_type is the Process
     // code hash_type (normally `type` / 1) and is checked by assemble/verify
     // against the Process binary.
-    if !got.is_inventory()
-        || got.cid_code_hash != expected_inventory.cid_code_hash
-        || got.cid_hash_type != expected_inventory.cid_hash_type
+    if got.cid_code_hash != state_args.cid_code_hash
+        || got.cid_hash_type != state_args.cid_hash_type
+        || terms.state_type_hash != *state_type_hash
     {
         return Err(BoxCellError::NotInventory);
     }
@@ -271,7 +339,7 @@ pub fn classify_box_cell(
     if data.len() > MAX_SPORE_DATA_LEN {
         return Err(BoxCellError::DataTooLarge);
     }
-    Ok(())
+    Ok(terms)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,7 +367,9 @@ pub fn classify_intention(
     let Ok(payload) = BlindboxPayload::decode(&cid.entry.payload.data) else {
         return FILTER_MALFORMED_DIGEST;
     };
-    if !is_supported_script_hash_type(payload.beneficiary.hash_type) {
+    if !is_supported_script_hash_type(payload.beneficiary.hash_type)
+        || is_cid_beneficiary(&payload.beneficiary, lock)
+    {
         return FILTER_MALFORMED_DIGEST;
     }
 
@@ -517,7 +587,7 @@ mod tests {
     #[test]
     fn process_lock_args_inventory_and_roundtrip() {
         let state = ProcessLockArgs::new([0xC1; 32], 1, alloc::vec![0x01]);
-        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1, [0x32; 32], MIN_DEPOSIT_CAPACITY);
         assert!(!state.is_inventory());
         assert!(inv.is_inventory());
         assert_ne!(state.encode().unwrap(), inv.encode().unwrap());
@@ -529,7 +599,7 @@ mod tests {
 
     #[test]
     fn classify_box_requires_inventory_and_spore() {
-        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1, [0x32; 32], MIN_DEPOSIT_CAPACITY);
         let lock = Script {
             code_hash: [0xAA; 32],
             hash_type: 1,
@@ -541,21 +611,36 @@ mod tests {
                 &lock,
                 Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
                 &[1],
-                &inv
+                &inv,
+                &[0x32; 32],
             ),
-            Ok(())
+            Ok(InventoryTerms {
+                state_type_hash: [0x32; 32],
+                minimum_price: MIN_DEPOSIT_CAPACITY,
+            })
+        );
+        assert_eq!(
+            classify_box_cell(
+                &lock,
+                Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, spore_id)),
+                &[1],
+                &inv,
+                &[0x33; 32],
+            ),
+            Err(BoxCellError::NotInventory)
         );
         assert_eq!(
             classify_box_cell(
                 &lock,
                 Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[1])),
                 &[1],
-                &inv
+                &inv,
+                &[0x32; 32],
             ),
             Err(BoxCellError::NotSpore)
         );
         assert_eq!(
-            classify_box_cell(&lock, None, &[1], &inv),
+            classify_box_cell(&lock, None, &[1], &inv, &[0x32; 32]),
             Err(BoxCellError::NotSpore)
         );
         let state_lock = Script {
@@ -570,7 +655,8 @@ mod tests {
                 &state_lock,
                 Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[0x51u8; 32])),
                 &[1],
-                &inv
+                &inv,
+                &[0x32; 32],
             ),
             Err(BoxCellError::NotInventory)
         );
@@ -620,7 +706,7 @@ mod tests {
 
     #[test]
     fn oversized_box_data_is_rejected() {
-        let inv = ProcessLockArgs::inventory([0xC1; 32], 1);
+        let inv = ProcessLockArgs::inventory([0xC1; 32], 1, [0x32; 32], MIN_DEPOSIT_CAPACITY);
         let lock = Script {
             code_hash: [0xAA; 32],
             hash_type: 1,
@@ -632,7 +718,8 @@ mod tests {
                 &lock,
                 Some((&SPORE_TYPE_CODE_HASH_TESTNET, 2, &[0x51u8; 32])),
                 &data,
-                &inv
+                &inv,
+                &[0x32; 32],
             ),
             Err(BoxCellError::DataTooLarge)
         );

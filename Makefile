@@ -21,7 +21,7 @@ prepare:
 	rustup target add riscv64imac-unknown-none-elf
 
 build:
-	RUSTFLAGS="$(FULL_RUSTFLAGS)" TARGET_CC="$(CLANG)" 		cargo build -p cid_spore_blindbox_process --target=riscv64imac-unknown-none-elf $(MODE_ARGS)
+	RUSTFLAGS="$(FULL_RUSTFLAGS)" TARGET_CC="$(CLANG)" 		cargo build --locked -p cid_spore_blindbox_process --target=riscv64imac-unknown-none-elf $(MODE_ARGS)
 	@set -eu; 	mkdir -p "$(TOP)/$(BUILD_DIR)"; 	for binary in $(BINARIES); do 		cp "$(CARGO_TARGET_DIR)/riscv64imac-unknown-none-elf/$(MODE)/$$binary" "$(TOP)/$(BUILD_DIR)/"; 		echo "copied $$binary -> $(TOP)/$(BUILD_DIR)/"; 	done
 
 test-host:
@@ -36,4 +36,5 @@ fmt:
 	cargo fmt --all -- --check
 
 clippy:
-	cargo clippy --locked --workspace --exclude cid_spore_blindbox_process --all-targets -- -D warnings
+	cargo clippy --locked --workspace --exclude cid_spore_blindbox_process --features cid-spore-blindbox-tests/vm --all-targets -- -D warnings
+	RUSTFLAGS="$(FULL_RUSTFLAGS)" TARGET_CC="$(CLANG)" cargo clippy --locked -p cid_spore_blindbox_process --target=riscv64imac-unknown-none-elf $(MODE_ARGS) -- -D warnings
