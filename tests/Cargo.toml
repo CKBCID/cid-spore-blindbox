@@ -5,8 +5,8 @@ edition.workspace = true
 publish = false
 
 [features]
-# Off-chain CKB-VM: our Process lock plus the live testnet Spore binary.
-# Kept off the default `cargo test` so CI stays on the host crates.
+# CKB VM tests with the deployed testnet CID and Spore binaries.
+# Kept off the default cargo test for quick policy checks.
 vm = ["dep:ckb-cinnabar-calculator", "dep:ckb-script", "dep:ckb-chain-spec", "dep:ckb-traits"]
 
 [dependencies]

@@ -6,16 +6,17 @@ on:
   pull_request:
 
 jobs:
-  host:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: fmt
-        run: cargo fmt --all -- --check
-      - name: clippy (host crates only)
-        run: cargo clippy --workspace --exclude cid_spore_blindbox_process --all-targets -- -D warnings
-      - name: test (host)
-        run: cargo test --workspace --exclude cid_spore_blindbox_process
+          targets: riscv64imac-unknown-none-elf
+      - name: Check formatting
+        run: make fmt
+      - name: Lint host crates, VM tests and RISC-V guest
+        run: make clippy
+      - name: Build RISC-V guest and run host, SSRI and CKB VM tests
+        run: make test

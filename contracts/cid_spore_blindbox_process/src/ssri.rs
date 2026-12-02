@@ -15,7 +15,7 @@ use cid_intention_filter::{
 use cid_protocol::{is_type_id_script, CidArgs};
 use cid_spore_blindbox_policy::{
     classify_box_cell, fee_from_tx_molecule_len, occupied_shannons, pack_transfer_spore_witness,
-    spore_code_dep, treasury_lock, BlindboxPayload, ProcessLockArgs, MAX_SPORE_DATA_LEN,
+    spore_code_dep, treasury_lock, BlindboxPayload, ProcessLockArgs,
 };
 use ckb_cinnabar_verifier::ssri::{SsriArgs, SsriSource};
 use ckb_std::ckb_types::packed::{
@@ -138,8 +138,6 @@ pub fn assemble_handler(
     if box_code != process_code || box_ht != process_ht {
         return Err(ProcessError::InventoryLock);
     }
-    let inventory =
-        ProcessLockArgs::inventory(expected_cid.cid_code_hash, expected_cid.cid_hash_type);
     let box_type = box_cell.output.type_().to_opt();
     let type_code: Option<[u8; 32]> = box_type.as_ref().map(|t| t.code_hash().unpack());
     let type_ht: Option<u8> = box_type.as_ref().map(|t| t.hash_type().into());
@@ -148,16 +146,17 @@ pub fn assemble_handler(
         (Some(code), Some(ht), Some(args)) => Some((code, ht, args)),
         _ => None,
     };
-    classify_box_cell(
+    let terms = classify_box_cell(
         &packed_to_script(&box_lock),
         typ_ref,
         &box_cell.data,
-        &inventory,
+        &expected_cid,
+        &process_type_hash,
     )
     .map_err(|_| ProcessError::InventoryLock)?;
-
-    if box_cell.data.len() > MAX_SPORE_DATA_LEN {
-        return Err(ProcessError::SporeTransferInvalid);
+    let box_cap: u64 = box_cell.output.capacity().unpack();
+    if !terms.accepts_payment(capacity, box_cap) {
+        return Err(ProcessError::PaymentMismatch);
     }
 
     let beneficiary = packed_script(&payload.beneficiary)?;
@@ -206,7 +205,6 @@ pub fn assemble_handler(
         .as_builder()
         .lock(beneficiary.clone())
         .build();
-    let box_cap: u64 = box_cell.output.capacity().unpack();
     let spore_occupied = occupied_capacity_shannons(&spore_out, box_cell.data.len());
     if box_cap < spore_occupied {
         return Err(ProcessError::CapacityInsufficient);
@@ -267,6 +265,10 @@ pub fn assemble_handler(
         .capacity(pack_u64(recreate_cap))
         .build();
 
+    let outputs_data = vec![process.data.clone(), Vec::new(), spore_data]
+        .into_iter()
+        .map(Bytes::from)
+        .pack();
     let tx = Transaction::new_builder()
         .raw(
             RawTransaction::new_builder()
@@ -275,12 +277,7 @@ pub fn assemble_handler(
                 .header_deps(raw.header_deps())
                 .inputs(inputs.pack())
                 .outputs(vec![recreate, payment_out, spore_out].pack())
-                .outputs_data(
-                    vec![process.data.clone(), Vec::<u8>::new(), spore_data.clone()]
-                        .into_iter()
-                        .map(Bytes::from)
-                        .pack(),
-                )
+                .outputs_data(outputs_data)
                 .build(),
         )
         .witnesses(witnesses.pack())

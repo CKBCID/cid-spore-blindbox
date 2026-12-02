@@ -3,8 +3,8 @@
 //!
 //! Default `cargo test` covers policy and filter request framing without an ELF.
 //! Ignored guest tests need `make build`. `make test` also enables the `vm`
-//! feature, which runs the process lock against the checked-in testnet Spore
-//! binary inside cinnabar's FakeRpc.
+//! feature, which runs the Process and the deployed testnet CID and Spore
+//! binaries in a local CKB VM.
 
 #[cfg(feature = "vm")]
 mod vm;
@@ -227,10 +227,15 @@ mod guest {
             .build()
     }
 
-    fn inventory_lock() -> Script {
-        let args = ProcessLockArgs::inventory(TEST_CID_CODE_HASH, TEST_CID_HASH_TYPE)
-            .encode()
-            .unwrap();
+    fn inventory_lock(state_type_hash: [u8; 32], minimum_price: u64) -> Script {
+        let args = ProcessLockArgs::inventory(
+            TEST_CID_CODE_HASH,
+            TEST_CID_HASH_TYPE,
+            state_type_hash,
+            minimum_price,
+        )
+        .encode()
+        .unwrap();
         Script::new_builder()
             .code_hash(Byte32::from_slice(&PROCESS_CODE).unwrap())
             .hash_type(1u8.into())
@@ -317,7 +322,12 @@ mod guest {
     }
 
     fn seed_success_host() -> (MockHost, Vec<u8>, [u8; 32]) {
-        seed_success(false)
+        seed_success(
+            false,
+            200_0000_0000,
+            MIN_DEPOSIT_CAPACITY,
+            b"spore-demo".to_vec(),
+        )
     }
 
     fn spore_code_dep() -> CellDep {
@@ -332,7 +342,12 @@ mod guest {
             .build()
     }
 
-    fn seed_success(include_spore_dep: bool) -> (MockHost, Vec<u8>, [u8; 32]) {
+    fn seed_success(
+        include_spore_dep: bool,
+        box_capacity: u64,
+        minimum_price: u64,
+        box_data: Vec<u8>,
+    ) -> (MockHost, Vec<u8>, [u8; 32]) {
         let type_id = type_id_script(b"blindbox-state");
         let pth: [u8; 32] = type_id.calc_script_hash().unpack();
         let box_hash = [0x44u8; 32];
@@ -366,11 +381,10 @@ mod guest {
             vec![],
         );
         let box_output = CellOutput::new_builder()
-            .capacity(200_0000_0000u64.pack())
-            .lock(inventory_lock())
+            .capacity(box_capacity.pack())
+            .lock(inventory_lock(pth, minimum_price))
             .type_(Some(spore_type()).pack())
             .build();
-        let box_data = b"spore-demo".to_vec();
 
         let host = MockHost::new();
         host.insert_block_hash(0, [0xAB; 32]);
@@ -460,11 +474,44 @@ mod guest {
     #[test]
     fn guest_assemble_does_not_duplicate_an_existing_spore_dep() {
         let exec = ProcessExecutor::new(require_bin());
-        let (host, draft, _) = seed_success(true);
+        let (host, draft, _) = seed_success(
+            true,
+            200_0000_0000,
+            MIN_DEPOSIT_CAPACITY,
+            b"spore-demo".to_vec(),
+        );
         let assembled = exec.assemble(&draft, host).expect("assemble");
         assert_eq!(assembled.cell_deps.len(), 1);
         let dep_hash: [u8; 32] = assembled.cell_deps[0].out_point().tx_hash().unpack();
         assert_eq!(dep_hash, SPORE_TESTNET_DEP_TX_HASH);
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_rejects_payment_below_box_capacity() {
+        let exec = ProcessExecutor::new(require_bin());
+        let (host, draft, _) = seed_success(
+            false,
+            MIN_DEPOSIT_CAPACITY + 1,
+            MIN_DEPOSIT_CAPACITY,
+            vec![1],
+        );
+        assert!(matches!(
+            exec.assemble(&draft, host),
+            Err(ExecutorError::Incompatible(33))
+        ));
+    }
+
+    #[ignore = "requires RISC-V guest; run make test"]
+    #[test]
+    fn guest_rejects_payment_below_listing_price() {
+        let exec = ProcessExecutor::new(require_bin());
+        let (host, draft, _) =
+            seed_success(false, 200_0000_0000, MIN_DEPOSIT_CAPACITY + 1, vec![1]);
+        assert!(matches!(
+            exec.assemble(&draft, host),
+            Err(ExecutorError::Incompatible(33))
+        ));
     }
 
     fn host_without_box() -> (MockHost, Vec<u8>, [u8; 32]) {
@@ -600,7 +647,7 @@ mod guest {
         // 196 CKB, above this 160 CKB box, so assemble must refuse.
         let box_output = CellOutput::new_builder()
             .capacity(160_0000_0000u64.pack())
-            .lock(inventory_lock())
+            .lock(inventory_lock(pth, MIN_DEPOSIT_CAPACITY))
             .type_(Some(spore_type()).pack())
             .build();
         let host = MockHost::new();
