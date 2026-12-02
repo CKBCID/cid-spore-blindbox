@@ -1,0 +1,15 @@
+[package]
+name = "cid_spore_blindbox_process"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ckb-std.workspace = true
+ckb-cinnabar-verifier.workspace = true
+cid-protocol.workspace = true
+cid-intention-filter.workspace = true
+cid-spore-blindbox-policy = { path = "../../crates/cid-spore-blindbox-policy" }
+ckb-ssri-std.workspace = true
+
+[features]
+default = []

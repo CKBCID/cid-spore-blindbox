@@ -1,0 +1,21 @@
+[package]
+name = "cid-spore-blindbox-tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+# Off-chain CKB-VM: our Process lock plus the live testnet Spore binary.
+# Kept off the default `cargo test` so CI stays on the host crates.
+vm = ["dep:ckb-cinnabar-calculator", "dep:ckb-script", "dep:ckb-chain-spec", "dep:ckb-traits"]
+
+[dependencies]
+cid-spore-blindbox-policy = { path = "../crates/cid-spore-blindbox-policy" }
+cid-protocol.workspace = true
+cid-intention-filter.workspace = true
+cid-process-executor.workspace = true
+ckb-types.workspace = true
+ckb-cinnabar-calculator = { git = "https://github.com/ashuralyk/ckb-cinnabar", rev = "8cd49b0dea7306c61d2977a660491f896440251b", optional = true }
+ckb-script = { version = "1.1.0", optional = true }
+ckb-chain-spec = { version = "1.1.0", optional = true }
+ckb-traits = { version = "1.1.0", optional = true }

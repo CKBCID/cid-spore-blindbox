@@ -1,0 +1,10 @@
+[package]
+name = "cid-spore-blindbox-policy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cid-protocol.workspace = true
+cid-intention-filter.workspace = true
+serde.workspace = true
+serde_molecule.workspace = true
