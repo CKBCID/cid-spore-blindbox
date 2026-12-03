@@ -19,7 +19,7 @@ Version 1 does **not**:
 - Lock Spores into CID lock. Spores have their own type and content data, which CID lock does not recognize as assets (spending would exit with code 29).
 - Automatically refund the user's CKB when the box has already been spent by someone else.
 
-Official tutorials cannot demonstrate "manipulable extraction." Therefore, this is **specified box opening**: the user specifies the OutPoint, and the on-chain rules execute according to this OutPoint.
+Official tutorials cannot demonstrate controllable draws. Therefore, this is **specified box opening**: the user specifies the OutPoint, and the on-chain rules execute according to this OutPoint.
 
 ## What Users Lock In
 
@@ -43,7 +43,7 @@ The official CID CLI currently can only write payloads with just "beneficiary Sc
 Asset restrictions:
 
 - Only accepts pure CKB with no type and empty data. 600 CKB is filter's pre-check lower limit. The final transaction price must also satisfy the inventory rules described below.
-- xUDT, cells with type, CKB with non-empty data will all be classified as unsupported by filter. They will **not** be refunded because "the box is gone."
+- xUDT, cells with type, CKB with non-empty data will all be classified as unsupported by filter. They will **not** be refunded, even via the spent-box path. These Intentions are rejected as unsupported assets and do not proceed to box availability checks.
 
 ## How Process Locks Inventory and Collects Payment
 
