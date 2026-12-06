@@ -124,26 +124,83 @@ Spore 转移只改 lock，type、data、capacity 保持不变。库存的完整 
 
 链上校验绑定库存的状态 TYPE_ID、订单指定的 OutPoint、付款和 Spore 输出。库存离开原 lock 时，必须同时完成该实例的有效 digest。CKB 在创建库存输出时不执行库存 lock，运营方应在入库前检查数据大小、Spore 版本、成交价和库存参数。状态 TYPE_ID 只能留在对应的状态 lock 上。输出容量至少要覆盖 CKB occupied。
 
+## 创建 Process 状态 cell
+
+本仓库提供 `create-state-cell` 工具用于构建 Process 状态 cell 交易和生成后端注册参数。
+
+### 编译工具
+
+```bash
+cargo build --package create-state-cell --release
+```
+
+编译后的二进制在 `target/release/create-state-cell`。
+
+### 使用方式
+
+该工具有两个子命令：
+
+#### 1. `create` - 构建状态 cell 交易
+
+```bash
+./target/release/create-state-cell create \
+  --process-code-type-id-args 0x<本案例Process代码cell的TYPE_ID args, 32字节> \
+  --cid-code-hash 0x<CID lock code hash, 32字节> \
+  --cid-hash-type 1 \
+  --instance-salt 0x<可选的实例标识> \
+  --capacity-ckb 200 \
+  --funding-input 0x<出资tx_hash>-<index> \
+  --funding-input-capacity-ckb 1000 \
+  --change-lock-code-hash 0x<找零lock code_hash> \
+  --change-lock-args 0x<找零lock args>
+```
+
+该命令输出：
+- 完整的状态 cell lock args
+- 交易骨架（inputs/outputs）
+- 计算出的 TYPE_ID args（交易上链后的状态 cell 身份）
+- 后端注册所需的 JSON 格式
+
+**重要**：工具**不会**自动广播交易。你需要：
+1. 手动添加 TYPE_ID script 到输出 0（工具会告诉你具体参数）
+2. 对交易签名
+3. 广播到 CKB 网络
+4. 等待确认（默认 24 个块）
+
+#### 2. `registration` - 为已有状态 cell 生成注册 JSON
+
+如果状态 cell 已经上链，可以直接生成注册 JSON：
+
+```bash
+./target/release/create-state-cell registration \
+  --identity-type-id-args 0x<状态cell的TYPE_ID args> \
+  --code-type-id-args 0x<Process代码cell的TYPE_ID args>
+```
+
 ## 怎么用自建的官方 daemon 注册
 
 不要默认官方公开 daemon 会接受第三方注册。第一版的开发者应**自己跑一份**官方后端（`ckb-cid-backend-server`，协议行为以 `main` / `c13d0de` 为准），把这个 Process 注册进去。后端始终是 keyless 的：不持有用户或运营方私钥，也不替你签名 Intention。
 
+**后端 API 确认**：官方 `ckb-cid-backend-server` main 分支的 `POST /v1/processes` 注册接口接受以下字段（见 `crates/cid-backend-daemon/src/registry_api.rs`）：
+- `identity_type_id_args`：状态 cell 的 TYPE_ID args（32 字节）
+- `identity_type_id`：可选，完整 type-script hash
+- `code_type_id_args`：Process 代码 cell 的 TYPE_ID args（32 字节）
+- `code_type_id`：可选，完整 code type-script hash
+
 建议步骤（部署和链上广播不在本仓库范围内，需你自行完成）：
 
 1. 按 CID v0.1.4 的方式部署本案例 Process 代码 cell（新的 code Type ID，不要覆盖已有 `cid_process_example`）。
-2. 创建 Process 状态 cell，把 lock 指向该 code Type ID，type 设为 TYPE_ID，args 绑定 CID 部署。需要补资时按上文配置出资 lock hash。
+2. 使用 `create-state-cell` 工具构建状态 cell 交易，或手动创建：lock 指向该 code Type ID，type 设为 TYPE_ID，args 绑定 CID 部署。需要补资时按上文配置出资 lock hash。
 3. 把预铸的 Spore 转到库存 lock，编码状态 TYPE_ID script hash 和每盒最低成交价。
 4. 启动官方 daemon。testnet 可参考其后端仓库的 `examples/cid.testnet.toml`。官方示例配置里通常只有 xUDT，没有 Spore。assemble 会在漏配时自己补上 Spore 代码 cell；静态 `[[cell_deps]]` 里再写一份也可以，同一个 outpoint 不会插两次。
-5. 把状态身份和代码 Type ID 登记到本机 registry（默认需打开 `observe.api_bind`，一般为回环地址）：
+5. 把状态身份和代码 Type ID 登记到本机 registry（默认需打开 `observe.api_bind`，一般为回环地址）。可使用 `create-state-cell` 输出的 JSON 格式：
 
 ```bash
 curl -sS -X POST http://127.0.0.1:9101/v1/processes \
   -H 'Content-Type: application/json' \
   -d '{
     "identity_type_id_args": "0x<状态 cell 的 TYPE_ID args，32 字节>",
-    "identity_type_id": "0x<可选，完整 type-script hash>",
-    "code_type_id_args": "0x<本案例 Process 代码 cell 的 TYPE_ID args，32 字节>",
-    "code_type_id": "0x<可选，完整 type-script hash>"
+    "code_type_id_args": "0x<本案例 Process 代码 cell 的 TYPE_ID args，32 字节>"
   }'
 ```
 
