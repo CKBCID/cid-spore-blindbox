@@ -164,7 +164,7 @@ For top-up salt encoding (`"topup" || funder_lock_hash[32] || suffix`), use the 
 --top-up-salt <32-byte funder lock script hash in hex> [--top-up-suffix <optional suffix hex>]
 ```
 
-Alternatively, encode manually via `--instance-salt` by concatenating: `0x746f707570` (ASCII "topup", 6 bytes) + `<32-byte funder lock script hash>` + `<optional suffix hex>`. Example: `--instance-salt 0x746f707570<64_hex_chars_lock_hash><optional_suffix>`.
+Alternatively, encode manually via `--instance-salt` by concatenating: `0x746f707570` (ASCII "topup", 5 bytes) + `<32-byte funder lock script hash>` + `<optional suffix hex>`. Example: `--instance-salt 0x746f707570<64_hex_chars_lock_hash><optional_suffix>`.
 
 The command outputs:
 - Complete state cell lock args
