@@ -13,6 +13,7 @@
 //! broadcast the transaction themselves and wait for confirmation before
 //! registering with the backend.
 
+use cid_protocol::TYPE_ID_CODE_HASH;
 use cid_spore_blindbox_policy::ProcessLockArgs;
 use ckb_types::{
     core::{Capacity, ScriptHashType, TransactionBuilder, TransactionView},
@@ -247,9 +248,12 @@ fn create_state_cell(
 
     output.push_str("=== Transaction Skeleton ===\n\n");
     output.push_str(&format!(
-        "Transaction hash: 0x{}\n",
+        "Skeleton hash (before TYPE_ID script added): 0x{}\n",
         hex::encode(tx.hash().raw_data())
     ));
+    output.push_str(
+        "Note: The final transaction hash will differ after adding the TYPE_ID type script.\n\n",
+    );
     output.push_str(&format!("Inputs: {}\n", tx.inputs().len()));
     output.push_str(&format!("Outputs: {}\n\n", tx.outputs().len()));
 
@@ -274,8 +278,16 @@ fn create_state_cell(
         let change_output = tx.output(1).unwrap();
         let change_cap: u64 = change_output.capacity().unpack();
         let change_cap_ckb = change_cap / SHANNONS_PER_CKB;
+        let change_cap_remainder = change_cap % SHANNONS_PER_CKB;
         output.push_str("Output 1 (Change):\n");
-        output.push_str(&format!("  capacity: {} CKB\n", change_cap_ckb));
+        if change_cap_remainder > 0 {
+            output.push_str(&format!(
+                "  capacity: {}.{:08} CKB\n",
+                change_cap_ckb, change_cap_remainder
+            ));
+        } else {
+            output.push_str(&format!("  capacity: {} CKB\n", change_cap_ckb));
+        }
         output.push_str(&format!(
             "  lock.code_hash: 0x{}\n",
             hex::encode(change_output.lock().code_hash().raw_data())
@@ -296,9 +308,10 @@ fn create_state_cell(
 
     output.push_str("=== Next Steps ===\n\n");
     output.push_str("1. Add the TYPE_ID script to output 0:\n");
-    output.push_str(
-        "   - code_hash: 0x00000000000000000000000000000000000000000000000000545950455f4944\n",
-    );
+    output.push_str(&format!(
+        "   - code_hash: 0x{}\n",
+        hex::encode(TYPE_ID_CODE_HASH)
+    ));
     output.push_str("   - hash_type: type (1)\n");
     output.push_str(&format!("   - args: 0x{}\n\n", hex::encode(type_id_args)));
 
@@ -330,9 +343,14 @@ fn format_registration_json(
     identity_type_id_args: &[u8; 32],
     code_type_id_args: &[u8; 32],
 ) -> String {
+    let identity_type_id = compute_type_id_script_hash(identity_type_id_args);
+    let code_type_id = compute_type_id_script_hash(code_type_id_args);
+
     serde_json::json!({
         "identity_type_id_args": format!("0x{}", hex::encode(identity_type_id_args)),
-        "code_type_id_args": format!("0x{}", hex::encode(code_type_id_args))
+        "identity_type_id": format!("0x{}", hex::encode(identity_type_id)),
+        "code_type_id_args": format!("0x{}", hex::encode(code_type_id_args)),
+        "code_type_id": format!("0x{}", hex::encode(code_type_id))
     })
     .to_string()
 }
@@ -356,14 +374,22 @@ fn build_transaction_skeleton(
         .output_data(Default::default());
 
     let change_cap = match change_capacity {
-        Some(c) => c,
+        Some(c) => {
+            let total_outputs = state_capacity.as_u64() + c.as_u64();
+            if total_outputs > funding_capacity.as_u64() {
+                return Err(
+                    "Change capacity too large: state + change exceeds funding capacity"
+                        .to_string(),
+                );
+            }
+            c
+        }
         None => {
-            let state_shannons = state_capacity.as_u64();
-            let change_shannons = funding_capacity
-                .as_u64()
-                .checked_sub(state_shannons)
-                .ok_or("Insufficient funding capacity")?;
-            Capacity::shannons(change_shannons)
+            return Err(
+                "Change capacity must be explicitly specified to reserve transaction fee capacity. \
+                 Use --change-capacity-ckb to set the change output capacity, leaving room for fees."
+                    .to_string(),
+            );
         }
     };
 
@@ -393,14 +419,8 @@ fn compute_type_id_args_from_first_input(tx: &TransactionView) -> Option<[u8; 32
 }
 
 fn compute_type_id_script_hash(type_id_args: &[u8; 32]) -> [u8; 32] {
-    let type_id_code_hash: [u8; 32] = [
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0x59, 0x50, 0x45, 0x5f, 0x49,
-        0x44, 0x00,
-    ];
-
     let script = Script::new_builder()
-        .code_hash(type_id_code_hash.pack())
+        .code_hash(TYPE_ID_CODE_HASH.pack())
         .hash_type(ScriptHashType::Type.into())
         .args(type_id_args.to_vec().pack())
         .build();
@@ -471,5 +491,177 @@ fn hash_type_to_string(hash_type: u8) -> &'static str {
         2 => "data1",
         4 => "data2",
         _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_id_code_hash_matches_protocol_constant() {
+        // Canonical TYPE_ID code_hash: 25 zeros + "TYPE_ID" (no trailing null)
+        let expected: [u8; 32] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0x59, 0x50,
+            0x45, 0x5f, 0x49, 0x44,
+        ];
+        assert_eq!(
+            TYPE_ID_CODE_HASH, expected,
+            "TYPE_ID_CODE_HASH constant must match canonical value"
+        );
+    }
+
+    #[test]
+    fn process_lock_args_encoding_roundtrip() {
+        let cid_code_hash = [0xC1; 32];
+        let cid_hash_type = 1u8;
+        let instance_salt = vec![0x01, 0x02, 0x03];
+
+        let args = ProcessLockArgs::new(cid_code_hash, cid_hash_type, instance_salt.clone());
+        let encoded = args.encode().expect("encode should succeed");
+
+        // Should be: 32 bytes code_hash + 1 byte hash_type + salt
+        assert_eq!(encoded.len(), 32 + 1 + instance_salt.len());
+        assert_eq!(&encoded[..32], &cid_code_hash);
+        assert_eq!(encoded[32], cid_hash_type);
+        assert_eq!(&encoded[33..], &instance_salt);
+
+        let decoded = ProcessLockArgs::decode(&encoded).expect("decode should succeed");
+        assert_eq!(decoded, args);
+    }
+
+    #[test]
+    fn type_id_script_hash_computation() {
+        let type_id_args = [0x11; 32];
+        let script_hash = compute_type_id_script_hash(&type_id_args);
+
+        // Should produce a 32-byte hash
+        assert_eq!(script_hash.len(), 32);
+
+        // Verify it matches manual computation
+        let script = Script::new_builder()
+            .code_hash(TYPE_ID_CODE_HASH.pack())
+            .hash_type(ScriptHashType::Type.into())
+            .args(type_id_args.to_vec().pack())
+            .build();
+        let expected = script.calc_script_hash();
+        assert_eq!(&script_hash, expected.as_slice());
+    }
+
+    #[test]
+    fn registration_json_contains_all_required_fields() {
+        let identity_args = [0x11; 32];
+        let code_args = [0x22; 32];
+
+        let json_str = format_registration_json(&identity_args, &code_args);
+        let json: serde_json::Value =
+            serde_json::from_str(&json_str).expect("should be valid JSON");
+
+        // Required fields
+        assert!(json["identity_type_id_args"].is_string());
+        assert!(json["code_type_id_args"].is_string());
+
+        // Optional fields (now included)
+        assert!(json["identity_type_id"].is_string());
+        assert!(json["code_type_id"].is_string());
+
+        // Verify field format (0x + 64 hex chars = 32 bytes)
+        let identity_args_str = json["identity_type_id_args"].as_str().unwrap();
+        assert!(identity_args_str.starts_with("0x"));
+        assert_eq!(identity_args_str.len(), 66); // 0x + 64 hex chars
+
+        let code_args_str = json["code_type_id_args"].as_str().unwrap();
+        assert!(code_args_str.starts_with("0x"));
+        assert_eq!(code_args_str.len(), 66);
+
+        let identity_type_id_str = json["identity_type_id"].as_str().unwrap();
+        assert!(identity_type_id_str.starts_with("0x"));
+        assert_eq!(identity_type_id_str.len(), 66);
+
+        let code_type_id_str = json["code_type_id"].as_str().unwrap();
+        assert!(code_type_id_str.starts_with("0x"));
+        assert_eq!(code_type_id_str.len(), 66);
+    }
+
+    #[test]
+    fn type_id_args_from_first_input_is_deterministic() {
+        let tx_hash = [0xAB; 32];
+        let index = 0u32;
+        let outpoint = OutPoint::new_builder()
+            .tx_hash(tx_hash.pack())
+            .index(index.pack())
+            .build();
+
+        let tx = TransactionBuilder::default()
+            .input(CellInput::new(outpoint, 0))
+            .build();
+
+        let type_id_args = compute_type_id_args_from_first_input(&tx).expect("should compute");
+
+        // Manual computation to verify
+        let mut blake = blake2b_rs::Blake2bBuilder::new(32)
+            .personal(b"ckb-default-hash")
+            .build();
+        blake.update(tx.inputs().get(0).unwrap().as_slice());
+        blake.update(&0u64.to_le_bytes());
+        let mut expected = [0u8; 32];
+        blake.finalize(&mut expected);
+
+        assert_eq!(type_id_args, expected);
+    }
+
+    #[test]
+    fn hex_parsing_accepts_with_and_without_prefix() {
+        let hex_no_prefix = "1111111111111111111111111111111111111111111111111111111111111111";
+        let hex_with_prefix = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        let hex_upper_prefix = "0X1111111111111111111111111111111111111111111111111111111111111111";
+
+        let result1 = parse_hex32(hex_no_prefix).unwrap();
+        let result2 = parse_hex32(hex_with_prefix).unwrap();
+        let result3 = parse_hex32(hex_upper_prefix).unwrap();
+
+        assert_eq!(result1, result2);
+        assert_eq!(result2, result3);
+        assert_eq!(result1, [0x11; 32]);
+    }
+
+    #[test]
+    fn change_capacity_validation_rejects_oversized() {
+        let funding = Capacity::shannons(1000 * SHANNONS_PER_CKB);
+        let state = Capacity::shannons(200 * SHANNONS_PER_CKB);
+        let change_too_large = Capacity::shannons(801 * SHANNONS_PER_CKB);
+
+        let result = build_transaction_skeleton(
+            OutPoint::default(),
+            funding,
+            Script::default(),
+            state,
+            Script::default(),
+            Some(change_too_large),
+        );
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Change capacity too large"));
+    }
+
+    #[test]
+    fn build_skeleton_requires_explicit_change() {
+        let funding = Capacity::shannons(1000 * SHANNONS_PER_CKB);
+        let state = Capacity::shannons(200 * SHANNONS_PER_CKB);
+
+        let result = build_transaction_skeleton(
+            OutPoint::default(),
+            funding,
+            Script::default(),
+            state,
+            Script::default(),
+            None, // No change specified
+        );
+
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .contains("Change capacity must be explicitly specified"));
     }
 }
