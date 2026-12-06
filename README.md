@@ -158,12 +158,19 @@ The tool has two subcommands:
 
 **Note on fees:** You must explicitly set `--change-capacity-ckb` to leave room for transaction fees. The tool does not automatically reserve fee capacity. A safe formula is: `change = funding - state - estimated_fee`, where `estimated_fee` should cover at least the occupied capacity of transaction structure plus reasonable fee rate buffer.
 
-For top-up salt encoding (`"topup" || funder_lock_hash[32] || suffix`), the tool accepts raw hex via `--instance-salt`. To encode a top-up salt, concatenate: `0x746f70757020` (ASCII "topup") + `<32-byte funder lock script hash>` + `<optional suffix hex>`. Example: `--instance-salt 0x746f707570<64_hex_chars_lock_hash><optional_suffix>`.
+For top-up salt encoding (`"topup" || funder_lock_hash[32] || suffix`), use the `--top-up-salt` flag which encodes the layout automatically:
+
+```bash
+--top-up-salt <32-byte funder lock script hash in hex> [--top-up-suffix <optional suffix hex>]
+```
+
+Alternatively, encode manually via `--instance-salt` by concatenating: `0x746f707570` (ASCII "topup", 6 bytes) + `<32-byte funder lock script hash>` + `<optional suffix hex>`. Example: `--instance-salt 0x746f707570<64_hex_chars_lock_hash><optional_suffix>`.
 
 The command outputs:
 - Complete state cell lock args
 - Transaction skeleton (inputs/outputs)
-- **Computed TYPE_ID args** (the state cell identity after the transaction is confirmed on-chain)
+- **Precomputed TYPE_ID args** (computed as `blake2b(first_input || output_index=0)`)
+- **Precomputed identity_type_id** and **code_type_id** (TYPE_ID script hashes)
 - Registration JSON required by the backend
 
 **Important:** The tool **does NOT** automatically broadcast transactions. You need to:
@@ -172,7 +179,7 @@ The command outputs:
 3. Broadcast to the CKB network
 4. Wait for confirmation (default 24 blocks)
 
-**Note:** The TYPE_ID args shown by the tool are computed from the transaction skeleton. The actual TYPE_ID and derived type-script hash can only be known after the transaction is confirmed on-chain. If you need `identity_type_id` for registration, query it after confirmation.
+**Note:** The TYPE_ID args and script hashes shown are precomputed from the transaction skeleton and remain valid as long as the first input (index 0) and TYPE_ID output index (0) stay unchanged. After broadcasting, verify the on-chain transaction matches the skeleton to confirm these values are correct.
 
 #### 2. `registration` - Generate Registration JSON for Existing State Cell
 
@@ -184,7 +191,7 @@ If the state cell is already on-chain, generate registration JSON directly:
   --code-type-id-args 0x<Process_code_cell_TYPE_ID_args>
 ```
 
-This outputs the JSON body for the registration API. After on-chain confirmation, you can also derive the optional `identity_type_id` and `code_type_id` fields by querying the live state cell and computing the script hashes.
+This outputs the JSON body for the registration API, including the precomputed optional `identity_type_id` and `code_type_id` fields (TYPE_ID script hashes derived from the args).
 
 ## How to Register with Self-Hosted Official Daemon
 

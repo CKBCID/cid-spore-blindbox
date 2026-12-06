@@ -49,8 +49,23 @@ enum Commands {
         cid_hash_type: u8,
 
         /// Instance salt (hex string, with or without 0x prefix). Leave empty for minimal args.
-        #[arg(long, value_name = "HEX", default_value = "")]
+        /// For top-up encoding, prefer --top-up-salt instead of manual concatenation.
+        #[arg(
+            long,
+            value_name = "HEX",
+            default_value = "",
+            conflicts_with = "top_up_salt"
+        )]
         instance_salt: String,
+
+        /// Funder lock script hash (32 bytes hex) for top-up salt encoding.
+        /// Encodes as "topup" || funder_lock_hash[32] || optional_suffix.
+        #[arg(long, value_name = "HEX", conflicts_with = "instance_salt")]
+        top_up_salt: Option<String>,
+
+        /// Optional suffix bytes (hex) to append after funder lock hash in top-up salt.
+        #[arg(long, value_name = "HEX", requires = "top_up_salt")]
+        top_up_suffix: Option<String>,
 
         /// Initial capacity in CKB for the state cell (will be used for Process fees)
         #[arg(long, default_value = "200")]
@@ -60,9 +75,9 @@ enum Commands {
         #[arg(long, value_name = "OUTPOINT")]
         funding_input: String,
 
-        /// Change output capacity in CKB (optional, computed from funding if not specified)
-        #[arg(long, value_name = "CKB")]
-        change_capacity_ckb: Option<u64>,
+        /// Change output capacity in CKB (required to reserve transaction fee capacity)
+        #[arg(long, value_name = "CKB", required = true)]
+        change_capacity_ckb: u64,
 
         /// Change output lock script code_hash (32 bytes hex)
         #[arg(long, value_name = "HEX")]
@@ -102,6 +117,8 @@ fn main() {
             cid_code_hash,
             cid_hash_type,
             instance_salt,
+            top_up_salt,
+            top_up_suffix,
             capacity_ckb,
             funding_input,
             change_capacity_ckb,
@@ -110,11 +127,29 @@ fn main() {
             change_lock_args,
             funding_input_capacity_ckb,
         } => {
+            let salt_bytes = if let Some(funder_hash_hex) = top_up_salt {
+                match encode_top_up_salt(&funder_hash_hex, top_up_suffix.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Error encoding top-up salt: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match parse_hex_bytes(&instance_salt) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Error parsing instance salt: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            };
+
             let result = create_state_cell(
                 &process_code_type_id_args,
                 &cid_code_hash,
                 cid_hash_type,
-                &instance_salt,
+                &salt_bytes,
                 capacity_ckb,
                 &funding_input,
                 change_capacity_ckb,
@@ -158,10 +193,10 @@ fn create_state_cell(
     process_code_type_id_args: &str,
     cid_code_hash_hex: &str,
     cid_hash_type: u8,
-    instance_salt_hex: &str,
+    instance_salt: &[u8],
     capacity_ckb: u64,
     funding_input_str: &str,
-    change_capacity_ckb: Option<u64>,
+    change_capacity_ckb: u64,
     change_lock_code_hash_hex: &str,
     change_lock_hash_type: u8,
     change_lock_args_hex: &str,
@@ -169,9 +204,9 @@ fn create_state_cell(
 ) -> Result<String, String> {
     let process_code_type_id_args = parse_hex32(process_code_type_id_args)?;
     let cid_code_hash = parse_hex32(cid_code_hash_hex)?;
-    let instance_salt = parse_hex_bytes(instance_salt_hex)?;
 
-    let process_lock_args = ProcessLockArgs::new(cid_code_hash, cid_hash_type, instance_salt);
+    let process_lock_args =
+        ProcessLockArgs::new(cid_code_hash, cid_hash_type, instance_salt.to_vec());
     let lock_args = process_lock_args
         .encode()
         .map_err(|e| format!("Failed to encode process lock args: {:?}", e))?;
@@ -204,7 +239,7 @@ fn create_state_cell(
         state_lock.clone(),
         capacity,
         change_lock,
-        change_capacity_ckb.map(|c| Capacity::shannons(c * SHANNONS_PER_CKB)),
+        Capacity::shannons(change_capacity_ckb * SHANNONS_PER_CKB),
     )?;
 
     let type_id_args =
@@ -240,10 +275,14 @@ fn create_state_cell(
     ));
     output.push_str(&format!("State cell capacity: {} CKB\n\n", capacity_ckb));
 
-    output.push_str("=== Computed TYPE_ID (after transaction is broadcast) ===\n\n");
+    output.push_str("=== Precomputed TYPE_ID (from transaction skeleton) ===\n\n");
     output.push_str(&format!(
-        "State cell Type ID args: 0x{}\n\n",
+        "State cell Type ID args: 0x{}\n",
         hex::encode(type_id_args)
+    ));
+    output.push_str(&format!(
+        "State cell identity_type_id: 0x{}\n\n",
+        hex::encode(compute_type_id_script_hash(&type_id_args))
     ));
 
     output.push_str("=== Transaction Skeleton ===\n\n");
@@ -361,7 +400,7 @@ fn build_transaction_skeleton(
     state_lock: Script,
     state_capacity: Capacity,
     change_lock: Script,
-    change_capacity: Option<Capacity>,
+    change_capacity: Capacity,
 ) -> Result<TransactionView, String> {
     let state_output = CellOutput::new_builder()
         .capacity(state_capacity.pack())
@@ -373,29 +412,16 @@ fn build_transaction_skeleton(
         .output(state_output)
         .output_data(Default::default());
 
-    let change_cap = match change_capacity {
-        Some(c) => {
-            let total_outputs = state_capacity.as_u64() + c.as_u64();
-            if total_outputs > funding_capacity.as_u64() {
-                return Err(
-                    "Change capacity too large: state + change exceeds funding capacity"
-                        .to_string(),
-                );
-            }
-            c
-        }
-        None => {
-            return Err(
-                "Change capacity must be explicitly specified to reserve transaction fee capacity. \
-                 Use --change-capacity-ckb to set the change output capacity, leaving room for fees."
-                    .to_string(),
-            );
-        }
-    };
+    let total_outputs = state_capacity.as_u64() + change_capacity.as_u64();
+    if total_outputs > funding_capacity.as_u64() {
+        return Err(
+            "Change capacity too large: state + change exceeds funding capacity".to_string(),
+        );
+    }
 
-    if change_cap.as_u64() > 0 {
+    if change_capacity.as_u64() > 0 {
         let change_output = CellOutput::new_builder()
-            .capacity(change_cap.pack())
+            .capacity(change_capacity.pack())
             .lock(change_lock)
             .build();
         builder = builder
@@ -492,6 +518,27 @@ fn hash_type_to_string(hash_type: u8) -> &'static str {
         4 => "data2",
         _ => "unknown",
     }
+}
+
+fn encode_top_up_salt(
+    funder_lock_hash_hex: &str,
+    suffix_hex: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    const TOP_UP_PREFIX: &[u8] = b"topup";
+
+    let funder_lock_hash = parse_hex32(funder_lock_hash_hex)?;
+    let suffix = if let Some(s) = suffix_hex {
+        parse_hex_bytes(s)?
+    } else {
+        Vec::new()
+    };
+
+    let mut result = Vec::with_capacity(TOP_UP_PREFIX.len() + 32 + suffix.len());
+    result.extend_from_slice(TOP_UP_PREFIX);
+    result.extend_from_slice(&funder_lock_hash);
+    result.extend_from_slice(&suffix);
+
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -638,7 +685,7 @@ mod tests {
             Script::default(),
             state,
             Script::default(),
-            Some(change_too_large),
+            change_too_large,
         );
 
         assert!(result.is_err());
@@ -646,22 +693,38 @@ mod tests {
     }
 
     #[test]
-    fn build_skeleton_requires_explicit_change() {
-        let funding = Capacity::shannons(1000 * SHANNONS_PER_CKB);
-        let state = Capacity::shannons(200 * SHANNONS_PER_CKB);
+    fn top_up_salt_encoding_matches_policy() {
+        let funder_hash = [0xAB; 32];
+        let suffix = vec![0x01, 0x02];
 
-        let result = build_transaction_skeleton(
-            OutPoint::default(),
-            funding,
-            Script::default(),
-            state,
-            Script::default(),
-            None, // No change specified
-        );
+        let encoded = encode_top_up_salt(
+            &format!("0x{}", hex::encode(funder_hash)),
+            Some(&hex::encode(&suffix)),
+        )
+        .expect("encode should succeed");
 
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("Change capacity must be explicitly specified"));
+        // Should be "topup" (5 bytes) + funder_hash (32 bytes) + suffix (2 bytes)
+        assert_eq!(encoded.len(), 5 + 32 + 2);
+        assert_eq!(&encoded[..5], b"topup");
+        assert_eq!(&encoded[5..37], &funder_hash);
+        assert_eq!(&encoded[37..], &suffix);
+
+        // Verify it matches ProcessLockArgs::top_up_funder
+        let args = ProcessLockArgs::new([0xC1; 32], 1, encoded.clone());
+        let parsed_funder = args.top_up_funder();
+        assert_eq!(parsed_funder, Some(funder_hash));
+    }
+
+    #[test]
+    fn top_up_salt_without_suffix() {
+        let funder_hash = [0xCD; 32];
+
+        let encoded = encode_top_up_salt(&format!("0x{}", hex::encode(funder_hash)), None)
+            .expect("encode should succeed");
+
+        // Should be "topup" (5 bytes) + funder_hash (32 bytes)
+        assert_eq!(encoded.len(), 5 + 32);
+        assert_eq!(&encoded[..5], b"topup");
+        assert_eq!(&encoded[5..], &funder_hash);
     }
 }
