@@ -914,7 +914,7 @@ mod tests {
             process_state_lock(&[]),
             Capacity::shannons(200 * SHANNONS_PER_CKB),
             secp_change_lock(20),
-            Capacity::shannons(1 * SHANNONS_PER_CKB),
+            Capacity::shannons(SHANNONS_PER_CKB),
         );
 
         assert!(result.is_err());

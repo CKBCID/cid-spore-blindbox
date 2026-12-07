@@ -14,9 +14,13 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: riscv64imac-unknown-none-elf
+      - name: Install OpenSSL headers for optional deploy runner
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - name: Check formatting
         run: make fmt
       - name: Lint host crates, VM tests and RISC-V guest
         run: make clippy
+      - name: Check optional Cinnabar deploy CLI
+        run: make check-runner
       - name: Build RISC-V guest and run host, SSRI and CKB VM tests
         run: make test

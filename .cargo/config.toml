@@ -1,0 +1,5 @@
+[alias]
+deploy = "run -p cid_spore_blindbox-runner -- deploy"
+migrate = "run -p cid_spore_blindbox-runner -- migrate"
+consume = "run -p cid_spore_blindbox-runner -- consume"
+list = "run -p cid_spore_blindbox-runner -- list"
