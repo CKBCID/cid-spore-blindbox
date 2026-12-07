@@ -1,0 +1,9 @@
+[package]
+edition.workspace = true
+name = "cid_spore_blindbox-runner"
+version.workspace = true
+description = "Optional Cinnabar deploy/migrate CLI for this workspace (not part of default host members)"
+publish = false
+
+[dependencies]
+ckb-cinnabar = { workspace = true }

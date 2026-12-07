@@ -2,7 +2,7 @@
 
 This is an example for **independent Dapp developers**: how to use the CID framework to implement a "specified box opening" version without modifying the CID lock or the official keyless backend protocol behavior.
 
-The repository depends on CID contracts **v0.1.4** (`b2d01e0`). It only provides a custom Process and its policy library. It will **not** replace `cid_process_example`, nor will it modify `deployment/` or the CID lock binary.
+The repository depends on CID contracts **v0.1.4** (`b2d01e0`). It only provides a custom Process and its policy library. It will **not** replace `cid_process_example`, nor will it modify the CID lock binary or CID's own deployment records. This repo's `deployment/` is only for **this** Process's Cinnabar deploy CLI output.
 
 ## Scope
 
@@ -209,9 +209,9 @@ Do not assume the official public daemon will accept third-party registrations. 
 
 The API validates that the state cell exists on-chain, has the correct lock (using the Process code Type ID), and has valid CID binding before persisting the registration.
 
-Recommended steps (deployment and on-chain broadcasting are not in the scope of this repository; you need to complete them yourself):
+Recommended steps (on-chain broadcasting is operator-owned; this repository does not spend or require a live wallet in CI):
 
-1. Deploy this example Process code cell according to CID v0.1.4 (new code Type ID, do not overwrite existing `cid_process_example`).
+1. Build the Process (`make build`), then deploy the code cell with the optional Cinnabar runner (new code Type ID, do not overwrite existing `cid_process_example`). See [Optional Cinnabar deploy CLI](#optional-cinnabar-deploy-cli).
 2. Create Process state cell using the `create-state-cell` tool or manually: lock pointing to that code Type ID, type set to TYPE_ID, args bound to CID deployment. If top-up is needed, configure the funder lock hash according to the section above.
 3. Transfer pre-minted Spores to inventory lock, encoding state TYPE_ID script hash and minimum price per box.
 4. Start the official daemon. For testnet, refer to `examples/cid.testnet.toml` in its backend repository. Official example configurations usually only have xUDT, not Spore. assemble will add the Spore code cell itself when missing; writing another copy in static `[[cell_deps]]` is also fine; the same outpoint will not be inserted twice.
@@ -259,17 +259,18 @@ Integration test `guest_assemble_fails_when_box_is_not_live_and_is_not_a_filter_
 
 ## Build and Test
 
-Requires Rust stable, `riscv64imac-unknown-none-elf`, and clang available for cross-compilation (`scripts/find_clang` will search in order of 18...system clang).
+Requires Rust stable, `riscv64imac-unknown-none-elf`, and clang available for cross-compilation (`contracts/cid_spore_blindbox_process/scripts/find_clang` will search in order of 18...system clang).
 
 ```bash
 make fmt
 make clippy
-cargo test            # Default: policy and protocol shape, does not need ELF
+cargo test            # Default host members: policy, create-state-cell, tests (no ELF, no deploy CLI)
 make build            # Build RISC-V ELF to build/release/
 make test             # Build ELF, run host, SSRI, and CKB VM tests
+make check-runner     # Optional: compile the Cinnabar deploy CLI (needs OpenSSL headers)
 ```
 
-Default `cargo test` will not link RISC-V contracts. Guest tests can also be manually specified:
+Default `cargo test` will not link RISC-V contracts and will not build `runner/`. Guest tests can also be manually specified:
 
 ```bash
 # Execute in repository root; path must be absolute, or relative to the *tests package* location.
@@ -277,12 +278,54 @@ export CID_SPORE_BLINDBOX_PATH="$PWD/build/release/cid_spore_blindbox_process"
 cargo test --locked -p cid-spore-blindbox-tests --features vm -- --include-ignored
 ```
 
-This repository does not deploy contracts, does not broadcast transactions, and does not spend testnet in tests.
+This repository's tests do not deploy contracts, broadcast transactions, or spend on any network.
+
+## Optional Cinnabar deploy CLI
+
+The Process is a Cinnabar Verify guest. The matching headless deploy surface lives in `runner/` (package `cid_spore_blindbox-runner`), following the same multi-crate pattern as the official CID workspace: a thin `ckb_cinnabar::dispatch()` binary, **not** a default workspace member.
+
+System prerequisite when building the runner (reqwest / OpenSSL):
+
+```bash
+# Debian/Ubuntu
+sudo apt-get install -y libssl-dev pkg-config
+```
+
+Cargo aliases in `.cargo/config.toml` (same names as the Cinnabar contract template):
+
+| Alias | Expands to |
+|-------|------------|
+| `cargo deploy` | `cargo run -p cid_spore_blindbox-runner -- deploy` |
+| `cargo migrate` | `cargo run -p cid_spore_blindbox-runner -- migrate` |
+| `cargo consume` | `cargo run -p cid_spore_blindbox-runner -- consume` |
+| `cargo list` | `cargo run -p cid_spore_blindbox-runner -- list` |
+
+Default CLI paths match `make build` output and this repo's `deployment/` tree (`--contract-path build/release`, `--deployment-path deployment`). Global flags such as `--json` / `--dry-run` / `--network` belong **before** the subcommand.
+
+```bash
+make build
+# Dry-run only: prints a record, does not write deployment/ or broadcast.
+# Global flags (--json, --dry-run, --network) must come before the subcommand.
+cargo run -p cid_spore_blindbox-runner -- --json --dry-run --network testnet deploy \
+  --contract-name cid_spore_blindbox_process --tag v0.1.0 \
+  --payer-address ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsq28phxutezqvjgfv5q38gn5kwek4m9km3cmajeqs \
+  --type-id
+
+# Equivalent via alias when only subcommand flags are needed (no extra `--`):
+#   cargo list --mode deployed
+```
+
+A real send writes `deployment/<network>/cid_spore_blindbox_process.json` and may use `--privkey-env` or interactive `ckb-cli`. Do not commit private keys or `.env` files. See `deployment/README.md`.
+
+`ckb-cinnabar` is pinned to the same rev as `ckb-cinnabar-verifier` (`8cd49b0`).
 
 ## Repository Structure
 
 - `crates/cid-spore-blindbox-policy`: payload, inventory salt, treasury lock, filter classification (no HostQuery)
+- `crates/create-state-cell`: offline state-cell / registration helper (does not broadcast)
 - `contracts/cid_spore_blindbox_process`: SSRI Process and on-chain verify
+- `runner/`: optional Cinnabar deploy/migrate/consume/list CLI (non-default member)
+- `deployment/`: Cinnabar deployment record directory for this Process
 - `tests` contains host, SSRI, and CKB VM tests, as well as CID and Spore binaries matching public deployment data hashes
 - `docs/PLAN.md` preserves initial version design background
 
