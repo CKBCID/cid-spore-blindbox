@@ -156,7 +156,9 @@ The tool has two subcommands:
   --change-capacity-ckb 799
 ```
 
-**Note on fees:** You must explicitly set `--change-capacity-ckb` to leave room for transaction fees. The tool does not automatically reserve fee capacity. A safe formula is: `change = funding - state - estimated_fee`, where `estimated_fee` should cover at least the occupied capacity of transaction structure plus reasonable fee rate buffer.
+Do **not** pass an inventory salt (`"inv" || …`) through `--instance-salt`. Inventory layout is reserved for box cells; SSRI rejects inventory locks as process state, and `create` refuses them before emitting a skeleton.
+
+**Note on fees and occupied capacity:** You must explicitly set `--change-capacity-ckb` to leave room for transaction fees. The tool does not automatically reserve fee capacity. A safe formula is: `change = funding - state - estimated_fee`. Independently, each output capacity must meet CKB occupied capacity: the state cell is checked as if TYPE_ID were already attached (empty salt needs at least 139 CKB), and change is checked against its actual lock (a 20-byte lock arg needs at least 61 CKB). The emitted skeleton still omits the TYPE_ID type script for the operator to attach later.
 
 For top-up salt encoding (`"topup" || funder_lock_hash[32] || suffix`), use the `--top-up-salt` flag which encodes the layout automatically:
 

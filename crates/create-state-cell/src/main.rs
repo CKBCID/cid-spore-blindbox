@@ -22,6 +22,9 @@ use ckb_types::{
 };
 use clap::{Parser, Subcommand};
 
+/// TYPE_ID args are always 32 bytes; only the length matters for occupied capacity.
+const TYPE_ID_ARGS_LEN: usize = 32;
+
 const SHANNONS_PER_CKB: u64 = 100_000_000;
 
 /// Create Process state cell for Spore Blindbox and generate registration parameters
@@ -207,6 +210,14 @@ fn create_state_cell(
 
     let process_lock_args =
         ProcessLockArgs::new(cid_code_hash, cid_hash_type, instance_salt.to_vec());
+    // Inventory salts are reserved for box cells. SSRI rejects is_inventory() locks as
+    // process state, so refuse them here before emitting a fundable skeleton.
+    if process_lock_args.is_inventory() {
+        return Err(
+            "Instance salt must not use the inventory prefix (\"inv\"); inventory salts are reserved for box cells and cannot be used as process state"
+                .to_string(),
+        );
+    }
     let lock_args = process_lock_args
         .encode()
         .map_err(|e| format!("Failed to encode process lock args: {:?}", e))?;
@@ -402,34 +413,76 @@ fn build_transaction_skeleton(
     change_lock: Script,
     change_capacity: Capacity,
 ) -> Result<TransactionView, String> {
-    let state_output = CellOutput::new_builder()
-        .capacity(state_capacity.pack())
-        .lock(state_lock)
+    // Skeleton omits the TYPE_ID type script (operator attaches it later), but occupied
+    // capacity must assume the final on-chain shape with TYPE_ID already attached.
+    let type_id_script = Script::new_builder()
+        .code_hash(TYPE_ID_CODE_HASH.pack())
+        .hash_type(ScriptHashType::Type.into())
+        .args([0u8; TYPE_ID_ARGS_LEN].to_vec().pack())
         .build();
 
-    let mut builder = TransactionBuilder::default()
-        .input(CellInput::new(funding_input, 0))
-        .output(state_output)
-        .output_data(Default::default());
+    let state_output = CellOutput::new_builder()
+        .capacity(state_capacity.pack())
+        .lock(state_lock.clone())
+        .build();
 
-    let total_outputs = state_capacity.as_u64() + change_capacity.as_u64();
+    let state_final = CellOutput::new_builder()
+        .capacity(state_capacity.pack())
+        .lock(state_lock)
+        .type_(Some(type_id_script).pack())
+        .build();
+    let state_occupied = occupied_capacity_shannons(&state_final, 0)?;
+    if state_capacity.as_u64() < state_occupied {
+        return Err(format!(
+            "State cell capacity {} shannons is below occupied capacity {} shannons (including TYPE_ID)",
+            state_capacity.as_u64(),
+            state_occupied
+        ));
+    }
+
+    // Fee is funding minus output capacities; keep it independent of occupied checks.
+    let total_outputs = state_capacity
+        .as_u64()
+        .saturating_add(change_capacity.as_u64());
     if total_outputs > funding_capacity.as_u64() {
         return Err(
             "Change capacity too large: state + change exceeds funding capacity".to_string(),
         );
     }
 
+    let mut builder = TransactionBuilder::default()
+        .input(CellInput::new(funding_input, 0))
+        .output(state_output)
+        .output_data(Default::default());
+
     if change_capacity.as_u64() > 0 {
         let change_output = CellOutput::new_builder()
             .capacity(change_capacity.pack())
             .lock(change_lock)
             .build();
+        let change_occupied = occupied_capacity_shannons(&change_output, 0)?;
+        if change_capacity.as_u64() < change_occupied {
+            return Err(format!(
+                "Change capacity {} shannons is below occupied capacity {} shannons",
+                change_capacity.as_u64(),
+                change_occupied
+            ));
+        }
         builder = builder
             .output(change_output)
             .output_data(Default::default());
     }
 
     Ok(builder.build())
+}
+
+fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> Result<u64, String> {
+    let data_capacity = Capacity::bytes(data_len)
+        .map_err(|e| format!("Invalid data length for occupied capacity: {:?}", e))?;
+    output
+        .occupied_capacity(data_capacity)
+        .map(|c| c.as_u64())
+        .map_err(|e| format!("Failed to compute occupied capacity: {:?}", e))
 }
 
 fn compute_type_id_args_from_first_input(tx: &TransactionView) -> Option<[u8; 32]> {
@@ -690,6 +743,137 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Change capacity too large"));
+    }
+
+    fn process_state_lock(salt: &[u8]) -> Script {
+        let args = ProcessLockArgs::new([0xC1; 32], 1, salt.to_vec())
+            .encode()
+            .expect("process lock args should encode");
+        Script::new_builder()
+            .code_hash([0xB1; 32].pack())
+            .hash_type(ScriptHashType::Type.into())
+            .args(args.pack())
+            .build()
+    }
+
+    fn secp_change_lock(args_len: usize) -> Script {
+        Script::new_builder()
+            .code_hash([0xB2; 32].pack())
+            .hash_type(ScriptHashType::Type.into())
+            .args(vec![0xAA; args_len].pack())
+            .build()
+    }
+
+    #[test]
+    fn create_rejects_inventory_instance_salt() {
+        let inventory_salt =
+            ProcessLockArgs::inventory([0xC1; 32], 1, [0x32; 32], 600 * SHANNONS_PER_CKB)
+                .instance_salt;
+
+        let result = create_state_cell(
+            &format!("0x{}", hex::encode([0xA1; 32])),
+            &format!("0x{}", hex::encode([0xC1; 32])),
+            1,
+            &inventory_salt,
+            200,
+            &format!("0x{}-0", hex::encode([0xF1; 32])),
+            700,
+            &format!("0x{}", hex::encode([0xD1; 32])),
+            1,
+            &hex::encode([0xAA; 20]),
+            1000,
+        );
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("inventory"),
+            "expected inventory rejection, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn occupied_capacity_rejects_underfunded_state_cell() {
+        // Empty salt + TYPE_ID occupies 139 CKB; 100 CKB must be rejected.
+        let result = build_transaction_skeleton(
+            OutPoint::default(),
+            Capacity::shannons(1000 * SHANNONS_PER_CKB),
+            process_state_lock(&[]),
+            Capacity::shannons(100 * SHANNONS_PER_CKB),
+            secp_change_lock(20),
+            Capacity::shannons(61 * SHANNONS_PER_CKB),
+        );
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("State cell capacity") && err.contains("occupied"),
+            "expected underfunded state rejection, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn occupied_capacity_rejects_underfunded_change() {
+        // 20-byte lock args occupy 61 CKB; 1 CKB change must be rejected.
+        let result = build_transaction_skeleton(
+            OutPoint::default(),
+            Capacity::shannons(1000 * SHANNONS_PER_CKB),
+            process_state_lock(&[]),
+            Capacity::shannons(200 * SHANNONS_PER_CKB),
+            secp_change_lock(20),
+            Capacity::shannons(1 * SHANNONS_PER_CKB),
+        );
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("Change capacity") && err.contains("occupied"),
+            "expected underfunded change rejection, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn occupied_capacity_accepts_exact_minima() {
+        // Empty-salt state with TYPE_ID: 139 CKB; 20-byte change lock: 61 CKB.
+        let result = build_transaction_skeleton(
+            OutPoint::default(),
+            Capacity::shannons(1000 * SHANNONS_PER_CKB),
+            process_state_lock(&[]),
+            Capacity::shannons(139 * SHANNONS_PER_CKB),
+            secp_change_lock(20),
+            Capacity::shannons(61 * SHANNONS_PER_CKB),
+        );
+
+        assert!(
+            result.is_ok(),
+            "exact occupied minima should pass: {:?}",
+            result.err()
+        );
+        let tx = result.unwrap();
+        assert_eq!(tx.outputs().len(), 2);
+        // Skeleton still omits TYPE_ID on the state output.
+        assert!(tx.output(0).unwrap().type_().to_opt().is_none());
+    }
+
+    #[test]
+    fn occupied_capacity_accepts_valid_capacities_with_fee() {
+        let result = build_transaction_skeleton(
+            OutPoint::default(),
+            Capacity::shannons(1000 * SHANNONS_PER_CKB),
+            process_state_lock(&[0x01, 0x02]),
+            Capacity::shannons(200 * SHANNONS_PER_CKB),
+            secp_change_lock(20),
+            Capacity::shannons(799 * SHANNONS_PER_CKB),
+        );
+
+        assert!(
+            result.is_ok(),
+            "funded outputs with fee headroom should pass: {:?}",
+            result.err()
+        );
     }
 
     #[test]
