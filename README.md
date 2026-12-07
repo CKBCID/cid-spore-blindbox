@@ -160,6 +160,8 @@ Do **not** pass an inventory salt (`"inv" || …`) through `--instance-salt`. In
 
 **Note on fees and occupied capacity:** You must explicitly set `--change-capacity-ckb` to leave room for transaction fees. The tool does not automatically reserve fee capacity. A safe formula is: `change = funding - state - estimated_fee`. Independently, each output capacity must meet CKB occupied capacity: the state cell is checked as if TYPE_ID were already attached (empty salt needs at least 139 CKB), and change is checked against its actual lock (a 20-byte lock arg needs at least 61 CKB). The emitted skeleton still omits the TYPE_ID type script for the operator to attach later.
 
+**Settlement-fee headroom:** Consensus allows a state cell at exactly occupied capacity, but digests subtract a positive settlement fee from state capacity (`(molecule_len + 4) * FEE_RATE / 1000`). Creating at the occupied minimum with no top-up funder leaves zero reserve, so the first order cannot settle. `create` rejects that case. Leave headroom above occupied — the needed reserve depends on expected digest size — or configure a top-up funder (`--top-up-salt` / `"topup" || …`) so the operator can refill before settling.
+
 For top-up salt encoding (`"topup" || funder_lock_hash[32] || suffix`), use the `--top-up-salt` flag which encodes the layout automatically:
 
 ```bash

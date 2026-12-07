@@ -232,6 +232,10 @@ fn create_state_cell(
 
     let capacity = Capacity::shannons(capacity_ckb * SHANNONS_PER_CKB);
 
+    // Consensus allows capacity == occupied, but digests subtract a positive settlement fee
+    // from state capacity. Zero headroom without a top-up funder cannot process the first order.
+    require_settlement_fee_headroom(capacity, &state_lock, &process_lock_args)?;
+
     let funding_input = parse_outpoint(funding_input_str)?;
     let change_lock_code_hash = parse_hex32(change_lock_code_hash_hex)?;
     let change_lock_args = parse_hex_bytes(change_lock_args_hex)?;
@@ -415,23 +419,14 @@ fn build_transaction_skeleton(
 ) -> Result<TransactionView, String> {
     // Skeleton omits the TYPE_ID type script (operator attaches it later), but occupied
     // capacity must assume the final on-chain shape with TYPE_ID already attached.
-    let type_id_script = Script::new_builder()
-        .code_hash(TYPE_ID_CODE_HASH.pack())
-        .hash_type(ScriptHashType::Type.into())
-        .args([0u8; TYPE_ID_ARGS_LEN].to_vec().pack())
-        .build();
-
+    // Consensus allows capacity == occupied; operational settlement headroom is enforced
+    // separately in create_state_cell.
     let state_output = CellOutput::new_builder()
         .capacity(state_capacity.pack())
         .lock(state_lock.clone())
         .build();
 
-    let state_final = CellOutput::new_builder()
-        .capacity(state_capacity.pack())
-        .lock(state_lock)
-        .type_(Some(type_id_script).pack())
-        .build();
-    let state_occupied = occupied_capacity_shannons(&state_final, 0)?;
+    let state_occupied = state_occupied_with_type_id(&state_lock)?;
     if state_capacity.as_u64() < state_occupied {
         return Err(format!(
             "State cell capacity {} shannons is below occupied capacity {} shannons (including TYPE_ID)",
@@ -474,6 +469,44 @@ fn build_transaction_skeleton(
     }
 
     Ok(builder.build())
+}
+
+/// Reject capacity == occupied when no top-up funder is configured.
+///
+/// Digests subtract a positive settlement fee from state capacity. Exact occupied is
+/// consensus-valid, but without headroom or a top-up path the state cannot settle.
+fn require_settlement_fee_headroom(
+    state_capacity: Capacity,
+    state_lock: &Script,
+    process_lock_args: &ProcessLockArgs,
+) -> Result<(), String> {
+    let occupied = state_occupied_with_type_id(state_lock)?;
+    if state_capacity.as_u64() == occupied && process_lock_args.top_up_funder().is_none() {
+        return Err(format!(
+            "State cell capacity equals occupied capacity ({} shannons) with no top-up funder configured; \
+             digests subtract a positive settlement fee from state capacity, so leave headroom above occupied \
+             (the reserve depends on expected digest size) or encode a top-up funder via --top-up-salt / topup instance salt",
+            occupied
+        ));
+    }
+    Ok(())
+}
+
+fn type_id_script_placeholder() -> Script {
+    Script::new_builder()
+        .code_hash(TYPE_ID_CODE_HASH.pack())
+        .hash_type(ScriptHashType::Type.into())
+        .args([0u8; TYPE_ID_ARGS_LEN].to_vec().pack())
+        .build()
+}
+
+fn state_occupied_with_type_id(state_lock: &Script) -> Result<u64, String> {
+    let state_final = CellOutput::new_builder()
+        .capacity(0u64.pack())
+        .lock(state_lock.clone())
+        .type_(Some(type_id_script_placeholder()).pack())
+        .build();
+    occupied_capacity_shannons(&state_final, 0)
 }
 
 fn occupied_capacity_shannons(output: &CellOutput, data_len: usize) -> Result<u64, String> {
@@ -764,25 +797,48 @@ mod tests {
             .build()
     }
 
+    fn create_args(
+        salt: &[u8],
+        capacity_ckb: u64,
+        change_capacity_ckb: u64,
+        funding_input_capacity_ckb: u64,
+    ) -> Result<String, String> {
+        create_state_cell(
+            &format!("0x{}", hex::encode([0xA1; 32])),
+            &format!("0x{}", hex::encode([0xC1; 32])),
+            1,
+            salt,
+            capacity_ckb,
+            &format!("0x{}-0", hex::encode([0xF1; 32])),
+            change_capacity_ckb,
+            &format!("0x{}", hex::encode([0xD1; 32])),
+            1,
+            &hex::encode([0xAA; 20]),
+            funding_input_capacity_ckb,
+        )
+    }
+
+    fn occupied_ckb_for_salt(salt: &[u8]) -> u64 {
+        let lock = Script::new_builder()
+            .code_hash(compute_type_id_script_hash(&[0xA1; 32]).pack())
+            .hash_type(ScriptHashType::Type.into())
+            .args(
+                ProcessLockArgs::new([0xC1; 32], 1, salt.to_vec())
+                    .encode()
+                    .expect("encode")
+                    .pack(),
+            )
+            .build();
+        state_occupied_with_type_id(&lock).expect("occupied") / SHANNONS_PER_CKB
+    }
+
     #[test]
     fn create_rejects_inventory_instance_salt() {
         let inventory_salt =
             ProcessLockArgs::inventory([0xC1; 32], 1, [0x32; 32], 600 * SHANNONS_PER_CKB)
                 .instance_salt;
 
-        let result = create_state_cell(
-            &format!("0x{}", hex::encode([0xA1; 32])),
-            &format!("0x{}", hex::encode([0xC1; 32])),
-            1,
-            &inventory_salt,
-            200,
-            &format!("0x{}-0", hex::encode([0xF1; 32])),
-            700,
-            &format!("0x{}", hex::encode([0xD1; 32])),
-            1,
-            &hex::encode([0xAA; 20]),
-            1000,
-        );
+        let result = create_args(&inventory_salt, 200, 700, 1000);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -790,6 +846,41 @@ mod tests {
             err.contains("inventory"),
             "expected inventory rejection, got: {}",
             err
+        );
+    }
+
+    #[test]
+    fn create_rejects_zero_settlement_reserve_without_top_up() {
+        // Exact occupied (139 CKB empty salt) is consensus-valid, but digests need fee headroom.
+        let result = create_args(&[], 139, 800, 1000);
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("top-up") && err.contains("occupied"),
+            "expected zero-reserve rejection without top-up, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn create_accepts_exact_occupied_when_top_up_funder_configured() {
+        let salt = encode_top_up_salt(&format!("0x{}", hex::encode([0xAB; 32])), None)
+            .expect("top-up salt");
+        let occupied_ckb = occupied_ckb_for_salt(&salt);
+        assert!(
+            occupied_ckb > 139,
+            "top-up salt increases occupied capacity"
+        );
+
+        let funding = occupied_ckb + 100;
+        let change = funding - occupied_ckb - 1;
+        let result = create_args(&salt, occupied_ckb, change, funding);
+
+        assert!(
+            result.is_ok(),
+            "exact occupied with top-up funder should pass: {:?}",
+            result.err()
         );
     }
 
