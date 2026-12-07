@@ -1,0 +1,17 @@
+[
+  {
+    "name": "cid_spore_blindbox_process",
+    "date": "2026-12-07T05:29:28.286663+00:00",
+    "operation": "deploy",
+    "version": "v0.1.1",
+    "tx_hash": "0x4fdeadc1953f8be6cb782692849e3beed7f0f6c4ea9907a69bace323b847a83d",
+    "out_index": 0,
+    "data_hash": "0x9f5944faf99173ab29959e45bd414e3db44b7d5c94ff1667cabcfd8b2473bc69",
+    "occupied_capacity": 15063800000000,
+    "payer_address": "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqv5puz2ee96nuh9nmc6rtm0n8v7agju4rgdmxlnk",
+    "contract_owner_address": "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqv5puz2ee96nuh9nmc6rtm0n8v7agju4rgdmxlnk",
+    "type_id": "0x3588c2d70820745b71a356b394b1ce702719d387d9cf538c33dd7ac9b1455fb4",
+    "type_id_args": "0x8b94f2d8680a6cf4730013362ce00721e07df4dad56f4b5741476b2a82500619",
+    "__comment": null
+  }
+]
