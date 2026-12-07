@@ -124,26 +124,107 @@ If the beneficiary lock's args are longer than the inventory lock, the Spore out
 
 On-chain verification binds the inventory's state TYPE_ID, the OutPoint specified by the order, payment, and Spore output. When inventory leaves its original lock, it must simultaneously complete a valid digest for that instance. CKB does not execute inventory lock when creating inventory outputs, so operators should check data size, Spore version, transaction price, and inventory parameters before warehousing. The state TYPE_ID can only remain on the corresponding state lock. Output capacity must at least cover CKB occupied.
 
+## Creating the Process State Cell
+
+This repository provides the `create-state-cell` tool for constructing Process state cell transactions and generating backend registration parameters.
+
+### Build the Tool
+
+```bash
+cargo build --package create-state-cell --release
+```
+
+The compiled binary will be at `target/release/create-state-cell`.
+
+### Usage
+
+The tool has two subcommands:
+
+#### 1. `create` - Construct State Cell Transaction
+
+```bash
+./target/release/create-state-cell create \
+  --process-code-type-id-args 0x<this_example_Process_code_cell_TYPE_ID_args_32_bytes> \
+  --cid-code-hash 0x<CID_lock_code_hash_32_bytes> \
+  --cid-hash-type 1 \
+  --instance-salt 0x<optional_instance_identifier> \
+  --capacity-ckb 200 \
+  --funding-input 0x<funding_tx_hash>-<index> \
+  --funding-input-capacity-ckb 1000 \
+  --change-lock-code-hash 0x<change_lock_code_hash> \
+  --change-lock-args 0x<change_lock_args> \
+  --change-capacity-ckb 799
+```
+
+Do **not** pass an inventory salt (`"inv" || …`) through `--instance-salt`. Inventory layout is reserved for box cells; SSRI rejects inventory locks as process state, and `create` refuses them before emitting a skeleton.
+
+**Note on fees and occupied capacity:** You must explicitly set `--change-capacity-ckb` to leave room for transaction fees. The tool does not automatically reserve fee capacity. A safe formula is: `change = funding - state - estimated_fee`. Independently, each output capacity must meet CKB occupied capacity: the state cell is checked as if TYPE_ID were already attached (empty salt needs at least 139 CKB), and change is checked against its actual lock (a 20-byte lock arg needs at least 61 CKB). The emitted skeleton still omits the TYPE_ID type script for the operator to attach later.
+
+**Settlement-fee headroom:** Consensus allows a state cell at exactly occupied capacity, but digests subtract a positive settlement fee from state capacity (`(molecule_len + 4) * FEE_RATE / 1000`). Creating at the occupied minimum with no top-up funder leaves zero reserve, so the first order cannot settle. `create` rejects that case. Leave headroom above occupied — the needed reserve depends on expected digest size — or configure a top-up funder (`--top-up-salt` / `"topup" || …`) so the operator can refill before settling.
+
+For top-up salt encoding (`"topup" || funder_lock_hash[32] || suffix`), use the `--top-up-salt` flag which encodes the layout automatically:
+
+```bash
+--top-up-salt <32-byte funder lock script hash in hex> [--top-up-suffix <optional suffix hex>]
+```
+
+Alternatively, encode manually via `--instance-salt` by concatenating: `0x746f707570` (ASCII "topup", 5 bytes) + `<32-byte funder lock script hash>` + `<optional suffix hex>`. Example: `--instance-salt 0x746f707570<64_hex_chars_lock_hash><optional_suffix>`.
+
+The command outputs:
+- Complete state cell lock args
+- Transaction skeleton (inputs/outputs)
+- **Precomputed TYPE_ID args** (computed as `blake2b(first_input || output_index=0)`)
+- **Precomputed identity_type_id** and **code_type_id** (TYPE_ID script hashes)
+- Registration JSON required by the backend
+
+**Important:** The tool **does NOT** automatically broadcast transactions. You need to:
+1. Manually add the TYPE_ID script to output 0 (the tool shows the exact parameters)
+2. Sign the transaction
+3. Broadcast to the CKB network
+4. Wait for confirmation (default 24 blocks)
+
+**Note:** The TYPE_ID args and script hashes shown are precomputed from the transaction skeleton and remain valid as long as the first input (index 0) and TYPE_ID output index (0) stay unchanged. After broadcasting, verify the on-chain transaction matches the skeleton to confirm these values are correct.
+
+#### 2. `registration` - Generate Registration JSON for Existing State Cell
+
+If the state cell is already on-chain, generate registration JSON directly:
+
+```bash
+./target/release/create-state-cell registration \
+  --identity-type-id-args 0x<state_cell_TYPE_ID_args> \
+  --code-type-id-args 0x<Process_code_cell_TYPE_ID_args>
+```
+
+This outputs the JSON body for the registration API, including the precomputed optional `identity_type_id` and `code_type_id` fields (TYPE_ID script hashes derived from the args).
+
 ## How to Register with Self-Hosted Official Daemon
 
 Do not assume the official public daemon will accept third-party registrations. Version 1 developers should **run their own** official backend (`ckb-cid-backend-server`, protocol behavior as of `main` / `c13d0de`), and register this Process into it. The backend is always keyless: it does not hold user or operator private keys, nor does it sign Intentions for you.
 
+**Backend API Confirmation:** The official `ckb-cid-backend-server` main branch's `POST /v1/processes` registration API accepts the following fields (see `crates/cid-backend-daemon/src/registry_api.rs`):
+- `identity_type_id_args`: State cell TYPE_ID args (32 bytes, **required**)
+- `identity_type_id`: Complete type-script hash (32 bytes, optional, fail-closed validation)
+- `code_type_id_args`: Process code cell TYPE_ID args (32 bytes, **required**)
+- `code_type_id`: Complete code type-script hash (32 bytes, optional, fail-closed validation)
+
+The API validates that the state cell exists on-chain, has the correct lock (using the Process code Type ID), and has valid CID binding before persisting the registration.
+
 Recommended steps (deployment and on-chain broadcasting are not in the scope of this repository; you need to complete them yourself):
 
 1. Deploy this example Process code cell according to CID v0.1.4 (new code Type ID, do not overwrite existing `cid_process_example`).
-2. Create Process state cell, with lock pointing to that code Type ID, type set to TYPE_ID, args bound to CID deployment. If top-up is needed, configure the funder lock hash according to the above.
+2. Create Process state cell using the `create-state-cell` tool or manually: lock pointing to that code Type ID, type set to TYPE_ID, args bound to CID deployment. If top-up is needed, configure the funder lock hash according to the section above.
 3. Transfer pre-minted Spores to inventory lock, encoding state TYPE_ID script hash and minimum price per box.
 4. Start the official daemon. For testnet, refer to `examples/cid.testnet.toml` in its backend repository. Official example configurations usually only have xUDT, not Spore. assemble will add the Spore code cell itself when missing; writing another copy in static `[[cell_deps]]` is also fine; the same outpoint will not be inserted twice.
-5. Register the state identity and code Type ID to the local registry (requires enabling `observe.api_bind`, usually loopback address):
+5. Register the state identity and code Type ID to the local registry (requires enabling `observe.api_bind`, usually loopback address). You can use the JSON format output by `create-state-cell`:
 
 ```bash
 curl -sS -X POST http://127.0.0.1:9101/v1/processes \
   -H 'Content-Type: application/json' \
   -d '{
-    "identity_type_id_args": "0x<state cell TYPE_ID args, 32 bytes>",
-    "identity_type_id": "0x<optional, full type-script hash>",
-    "code_type_id_args": "0x<this example Process code cell TYPE_ID args, 32 bytes>",
-    "code_type_id": "0x<optional, full type-script hash>"
+    "identity_type_id_args": "0x<state_cell_TYPE_ID_args_32_bytes>",
+    "identity_type_id": "0x<optional_full_type_script_hash_32_bytes>",
+    "code_type_id_args": "0x<Process_code_cell_TYPE_ID_args_32_bytes>",
+    "code_type_id": "0x<optional_full_code_type_script_hash_32_bytes>"
   }'
 ```
 

@@ -4,11 +4,13 @@ resolver = "2"
 # Host-first defaults: plain cargo check/test must not link the RISC-V contract.
 default-members = [
   "crates/cid-spore-blindbox-policy",
+  "crates/create-state-cell",
   "tests",
 ]
 
 members = [
   "crates/cid-spore-blindbox-policy",
+  "crates/create-state-cell",
   "contracts/cid_spore_blindbox_process",
   "tests",
 ]
