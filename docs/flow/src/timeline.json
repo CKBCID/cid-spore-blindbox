@@ -1,0 +1,158 @@
+[
+  {
+    "tag": "Request",
+    "title": "Opening a Spore blind box",
+    "source": "TX 1   /   Your wallet  →  CKB",
+    "seconds": 25.02,
+    "cues": [
+      {
+        "start": 0,
+        "at": 0,
+        "en": "Opening a Spore blind box takes two transactions.",
+        "zh": "开一个 Spore 盲盒，需要两笔交易。"
+      },
+      {
+        "start": 3.205,
+        "at": 4.13,
+        "en": "You only sign the first.",
+        "zh": "你只需要签第一笔。"
+      },
+      {
+        "start": 5.171,
+        "at": 6.45,
+        "en": "In the app, pick box two and enter your wallet address.",
+        "zh": "选中 2 号盒，填入自己的钱包地址。"
+      },
+      {
+        "start": 8.687,
+        "at": 10.37,
+        "en": "The app uses those details to build your Intention.",
+        "zh": "应用把盒子的 OutPoint 和收件地址写入 Intention。"
+      },
+      {
+        "start": 11.786,
+        "at": 14.02,
+        "en": "Check the price, then sign in your wallet.",
+        "zh": "核对价格，再用钱包签名。"
+      },
+      {
+        "start": 14.445,
+        "at": 17.16,
+        "en": "Your wallet sends the transaction to CKB.",
+        "zh": "钱包将交易广播到 CKB。"
+      },
+      {
+        "start": 17.253,
+        "at": 20.05,
+        "en": "It creates an Intention cell holding six hundred CKB.",
+        "zh": "交易上链后，生成一枚存有 600 CKB 的 Intention Cell。"
+      }
+    ]
+  },
+  {
+    "tag": "Worker",
+    "title": "How the backend handles your Intention",
+    "source": "CID BACKEND   /   Indexer  →  DigestLoop  →  Worker",
+    "seconds": 29.11,
+    "cues": [
+      {
+        "start": 21.258,
+        "at": 0.0,
+        "en": "How does the backend find yours?",
+        "zh": "Backend 怎么找到你的请求？"
+      },
+      {
+        "start": 23.407,
+        "at": 2.64,
+        "en": "It scans the indexer for live Intentions,",
+        "zh": "它通过索引器扫描尚未花费的 Intention，"
+      },
+      {
+        "start": 25.93,
+        "at": 5.51,
+        "en": "and reads the Process ID on each cell.",
+        "zh": "读取每枚 Cell 中的 Process 标识。"
+      },
+      {
+        "start": 28.432,
+        "at": 9.48,
+        "en": "Yours points to the blind box, so the loop sends it to that worker.",
+        "zh": "你的请求指向盲盒 Process，调度器就把它交给盲盒 Worker。"
+      },
+      {
+        "start": 32.189,
+        "at": 12.56,
+        "en": "This Process handles one box at a time.",
+        "zh": "这个 Process 每次处理一个盒子。"
+      },
+      {
+        "start": 34.933,
+        "at": 15.21,
+        "en": "The worker runs the contract locally.",
+        "zh": "Worker 在本地运行合约。"
+      },
+      {
+        "start": 37.232,
+        "at": 18.0,
+        "en": "Is box two still available? Did you pay enough?",
+        "zh": "2 号盒还在吗？付款够吗？"
+      },
+      {
+        "start": 40.399,
+        "at": 22.13,
+        "en": "If so, the contract builds the second transaction.",
+        "zh": "条件满足，合约就组装第二笔交易。"
+      },
+      {
+        "start": 43.6,
+        "at": 25.02,
+        "en": "The worker checks it with the node, then submits it.",
+        "zh": "Worker 请节点预检，通过后再提交。"
+      }
+    ]
+  },
+  {
+    "tag": "Reveal",
+    "title": "The Spore arrives in your wallet",
+    "source": "TX 2   /   CKB settlement  →  Your wallet",
+    "seconds": 20.47,
+    "cues": [
+      {
+        "start": 46.717,
+        "at": 0.0,
+        "en": "When CKB commits it, the treasury gets paid,",
+        "zh": "第二笔交易上链后，金库收到付款，"
+      },
+      {
+        "start": 49.542,
+        "at": 3.26,
+        "en": "and the Process state updates.",
+        "zh": "Process 状态同步更新。"
+      },
+      {
+        "start": 51.449,
+        "at": 5.89,
+        "en": "That same transaction transfers the original Spore to your address.",
+        "zh": "同一笔交易把原有的 Spore 转到你指定的地址。"
+      },
+      {
+        "start": 55.643,
+        "at": 10.99,
+        "en": "Open a wallet that supports Spore.",
+        "zh": "打开支持 Spore 的钱包。"
+      },
+      {
+        "start": 57.872,
+        "at": 13.65,
+        "en": "Once it syncs, there's your collectible.",
+        "zh": "同步后，你就能在钱包里看到这件藏品。"
+      },
+      {
+        "start": 60.394,
+        "at": 17.05,
+        "en": "No second signature. No extra claim.",
+        "zh": "无需再次签名，也不用额外领取。"
+      }
+    ]
+  }
+]

@@ -1,0 +1,87 @@
+1
+00:00:00,000 --> 00:00:03,200
+Opening a Spore blind box takes two transactions.
+
+2
+00:00:03,200 --> 00:00:05,167
+You only sign the first.
+
+3
+00:00:05,167 --> 00:00:08,700
+In the app, pick box two and enter your wallet address.
+
+4
+00:00:08,700 --> 00:00:11,800
+The app uses those details to build your Intention.
+
+5
+00:00:11,800 --> 00:00:14,433
+Check the price, then sign in your wallet.
+
+6
+00:00:14,433 --> 00:00:17,267
+Your wallet sends the transaction to CKB.
+
+7
+00:00:17,267 --> 00:00:21,267
+It creates an Intention cell holding six hundred CKB.
+
+8
+00:00:21,267 --> 00:00:23,400
+How does the backend find yours?
+
+9
+00:00:23,400 --> 00:00:25,933
+It scans the indexer for live Intentions,
+
+10
+00:00:25,933 --> 00:00:28,433
+and reads the Process ID on each cell.
+
+11
+00:00:28,433 --> 00:00:32,200
+Yours points to the blind box, so the loop sends it to that worker.
+
+12
+00:00:32,200 --> 00:00:34,933
+This Process handles one box at a time.
+
+13
+00:00:34,933 --> 00:00:37,233
+The worker runs the contract locally.
+
+14
+00:00:37,233 --> 00:00:40,400
+Is box two still available? Did you pay enough?
+
+15
+00:00:40,400 --> 00:00:43,600
+If so, the contract builds the second transaction.
+
+16
+00:00:43,600 --> 00:00:46,733
+The worker checks it with the node, then submits it.
+
+17
+00:00:46,733 --> 00:00:49,533
+When CKB commits it, the treasury gets paid,
+
+18
+00:00:49,533 --> 00:00:51,433
+and the Process state updates.
+
+19
+00:00:51,433 --> 00:00:55,633
+That same transaction transfers the original Spore to your address.
+
+20
+00:00:55,633 --> 00:00:57,867
+Open a wallet that supports Spore.
+
+21
+00:00:57,867 --> 00:01:00,400
+Once it syncs, there's your collectible.
+
+22
+00:01:00,400 --> 00:01:04,300
+No second signature. No extra claim.

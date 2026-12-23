@@ -1,8 +1,39 @@
 # CID Spore Blindbox (Official Example v1)
 
-This is an example for **independent Dapp developers**: how to use the CID framework to implement a "specified box opening" version without modifying the CID lock or the official keyless backend protocol behavior.
+This [CID](https://github.com/CKBCID/ckb-common-intention-dispatch) Process
+lets a buyer choose a specific pre-minted Spore and pay for it on CKB.
+The buyer signs once. A compatible backend can settle the purchase while
+the buyer is offline.
 
-The repository depends on CID contracts **v0.1.4** (`b2d01e0`). It only provides a custom Process and its policy library. It will **not** replace `cid_process_example`, nor will it modify the CID lock binary or CID's own deployment records. This repo's `deployment/` is only for **this** Process's Cinnabar deploy CLI output.
+## Opening a Spore blind box
+
+**Two transactions, one signature** · 1 min 4 sec · English narration with English and Chinese captions
+
+https://github.com/user-attachments/assets/1b117297-e48c-48ff-b523-8ae2fdef87f3
+
+1. **Choose and sign.** The buyer selects Box 2 and a recipient. The app
+   encodes the box’s OutPoint and the recipient’s script in the Intention
+   payload. The wallet signs and broadcasts the first transaction, putting
+   600 CKB into an Intention cell for this Process.
+2. **Find and settle.** The backend finds the cell through the indexer and
+   routes it by `process_type_hash`. The worker runs the Process to check
+   the selected inventory cell and price, then checks the proposed second
+   transaction with the node before submitting it.
+3. **Receive the Spore.** CKB commits the Spore transfer, treasury payment
+   and state update together. The recipient sees the original Spore when
+   their wallet syncs. No second signature or claim transaction is required.
+
+[Follow the video in the code](docs/flow/README.md#follow-the-code) · [English subtitles](docs/flow/spore-blind-box.en.srt) · [中文字幕](docs/flow/spore-blind-box.zh.srt)
+
+> [!NOTE]
+> Version 1 targets CID v0.1.4 (`b2d01e0`). The [Process](contracts/cid_spore_blindbox_process/src/main.rs#L72-L76)
+> exports `batch`, `filter` and `assemble`. The [current backend](https://github.com/CKBCID/ckb-cid-backend-server)
+> requires [four SSRI methods](https://github.com/CKBCID/ckb-common-intention-dispatch/blob/main/docs/ssri-backend-interface.md).
+> Port this Process to `new_context`, `batch`, `handle` and `assemble` before
+> using it with that backend.
+
+This repository contains the custom Process and its policy library.
+Its `deployment/` records belong to this Process only.
 
 ## Scope
 
@@ -199,9 +230,14 @@ This outputs the JSON body for the registration API, including the precomputed o
 
 ## How to Register with Self-Hosted Official Daemon
 
-Do not assume the official public daemon will accept third-party registrations. Version 1 developers should **run their own** official backend (`ckb-cid-backend-server`, protocol behavior as of `main` / `c13d0de`), and register this Process into it. The backend is always keyless: it does not hold user or operator private keys, nor does it sign Intentions for you.
+These instructions target the [v1-compatible backend](https://github.com/CKBCID/ckb-cid-backend-server/tree/c13d0de2a8d34b71c4cea991381837695010decf).
+Use a self-hosted daemon with the matching SSRI interface. The daemon
+holds no private keys. The buyer signs the Intention transaction in their
+wallet. Registration alone does not establish SSRI compatibility.
 
-**Backend API Confirmation:** The official `ckb-cid-backend-server` main branch's `POST /v1/processes` registration API accepts the following fields (see `crates/cid-backend-daemon/src/registry_api.rs`):
+The [registration API](https://github.com/CKBCID/ckb-cid-backend-server/blob/c13d0de2a8d34b71c4cea991381837695010decf/crates/cid-backend-daemon/src/registry_api.rs)
+accepts these fields in `POST /v1/processes`.
+
 - `identity_type_id_args`: State cell TYPE_ID args (32 bytes, **required**)
 - `identity_type_id`: Complete type-script hash (32 bytes, optional, fail-closed validation)
 - `code_type_id_args`: Process code cell TYPE_ID args (32 bytes, **required**)
